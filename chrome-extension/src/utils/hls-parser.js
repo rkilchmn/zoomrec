@@ -6,7 +6,9 @@
 /**
  * @typedef {Object} HlsVariant
  * @property {string}      url        — absolute URL of the variant playlist
- * @property {number}      bandwidth  — bits per second
+ * @property {number}      bandwidth  — peak bits per second (BANDWIDTH)
+ * @property {number}      averageBandwidth — bits per second (AVERAGE-BANDWIDTH, falls back to BANDWIDTH)
+ * @property {number|null} frameRate  — frames per second, if declared
  * @property {number|null} width
  * @property {number|null} height
  * @property {string}      codecs
@@ -62,6 +64,8 @@ export function parseMasterPlaylist(body, baseUrl) {
     if (pendingAttrs && trimmed && !trimmed.startsWith('#')) {
       const url = resolveUrl(trimmed, baseUrl);
       const bandwidth = parseInt(pendingAttrs.BANDWIDTH, 10) || 0;
+      const averageBandwidth = parseInt(pendingAttrs['AVERAGE-BANDWIDTH'], 10) || bandwidth;
+      const frameRate = parseFloat(pendingAttrs['FRAME-RATE']) || null;
       const codecs = pendingAttrs.CODECS || '';
       const resolution = pendingAttrs.RESOLUTION || '';
       let width = null;
@@ -72,7 +76,7 @@ export function parseMasterPlaylist(body, baseUrl) {
         height = h || null;
       }
       const label = height ? `${height}p` : `${Math.round(bandwidth / 1000)}k`;
-      variants.push({ url, bandwidth, width, height, codecs, label });
+      variants.push({ url, bandwidth, averageBandwidth, frameRate, width, height, codecs, label });
       pendingAttrs = null;
     }
   }

@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Video Downloader — Settings</title>
+  <title>Zoomrec Video Downloader — Settings</title>
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
   <div class="container">
     <div class="page-header">
-      <h1>Video Downloader Settings</h1>
+      <h1>Zoomrec Video Downloader Settings</h1>
     </div>
 
     <section>
@@ -23,29 +23,22 @@
     </section>
 
     <section>
-      <label for="defaultQuality">Preferred quality</label>
-      <select id="defaultQuality">
-        <option value="">Highest available</option>
-        <option value="1080">1080p</option>
-        <option value="720">720p</option>
-        <option value="480">480p</option>
-        <option value="360">360p</option>
-      </select>
-      <p class="hint">For HLS/DASH streams with multiple qualities, auto-select this level.</p>
+      <h2 class="section-title">Zoomrec</h2>
+      <label for="zrServerUrl">Server address</label>
+      <input id="zrServerUrl" type="url" placeholder="http://localhost:8081">
+      <label for="zrApiKey">API key</label>
+      <input id="zrApiKey" type="password" autocomplete="off">
+      <p class="hint">Used by "Create Video Download Event" in the popup. Events are created via the external API as the key's owner (see your Zoomrec server admin for keys). Stored only in this browser (not synced), encrypted at rest.</p>
     </section>
 
-    <section>
-      <label for="downloadPath">Download subfolder</label>
-      <input id="downloadPath" type="text" placeholder="e.g. Videos">
-      <p class="hint">Relative to your default Chrome download directory. Leave blank for default.</p>
-    </section>
-
+    <!-- Notification checkbox removed (setting was unused); uncomment to restore:
     <section class="checkbox-section">
       <label>
         <input id="showNotifications" type="checkbox">
         Show notification on download complete
       </label>
     </section>
+    -->
 
     <div class="actions">
       <button type="button" id="btn-save" class="btn btn-primary">Save</button>
@@ -53,6 +46,6 @@
     </div>
   </div>
 
-  <script src="options.js"></script>
+  <script src="options.js" type="module"></script>
 </body>
 </html>

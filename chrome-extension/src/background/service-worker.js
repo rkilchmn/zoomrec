@@ -7,7 +7,7 @@
 import { extFromUrl, extFromMime, filenameFromUrl, formatBytes } from '../utils/formats.js';
 import {
   parseMasterPlaylist, parseMediaPlaylistDetailed,
-  isMasterPlaylist, isHlsPlaylist, isAesEncrypted,
+  isMasterPlaylist, isHlsPlaylist,
 } from '../utils/hls-parser.js';
 import { parseMpd, isDashManifest } from '../utils/dash-parser.js';
 import {
@@ -177,6 +177,8 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     const contentLength = details.responseHeaders
       ?.find(h => h.name.toLowerCase() === 'content-length')?.value;
+    // e.g. video/mp4; codecs="avc1.640028, mp4a.40.2"
+    const contentCodecs = contentType.match(/codecs=["']?([^"';]+)/i)?.[1]?.trim() || null;
 
     // Track manifests separately for iframe resolution
     if (isManifest) {
@@ -202,6 +204,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         url: details.url,
         type: isManifest ? 'stream' : 'direct',
         mime: contentType.split(';')[0].trim() || null,
+        codecs: contentCodecs,
         size: contentLength ? parseInt(contentLength, 10) : null,
         width: null,
         height: null,
@@ -272,15 +275,12 @@ const activeDownloads = new Map();
 async function startSimpleDownload(url, filename, tabId) {
   const settings = await chrome.storage.sync.get({
     defaultFormat: '',
-    downloadPath: '',
   });
 
   const opts = { url };
 
   if (filename) {
-    opts.filename = settings.downloadPath
-      ? `${settings.downloadPath}/${filename}`
-      : filename;
+    opts.filename = filename;
   }
 
   if (settings.defaultFormat && filename) {
@@ -358,26 +358,33 @@ async function expandHls(masterUrl, authHeaders = {}, tabId = null) {
     const ctx = { tabId, authHeaders };
     const body = await fetchTextWithStrategy(masterUrl, 'manifest', ctx);
 
-    if (!isHlsPlaylist(body)) return { variants: [], encrypted: false };
+    if (!isHlsPlaylist(body)) return { variants: [], encrypted: false, totalDuration: 0, segmentCount: 0 };
 
     if (!isMasterPlaylist(body)) {
       const detail = parseMediaPlaylistDetailed(body, masterUrl);
       return {
-        variants: [{ url: masterUrl, label: 'Default', bandwidth: 0, width: null, height: null }],
+        variants: [{ url: masterUrl, label: 'Default', bandwidth: 0, averageBandwidth: 0, frameRate: null, width: null, height: null, codecs: '' }],
         encrypted: detail.encrypted,
+        totalDuration: detail.totalDuration,
+        segmentCount: detail.segments.length,
       };
     }
 
     const variants = parseMasterPlaylist(body, masterUrl);
     let encrypted = false;
+    let totalDuration = 0;
+    let segmentCount = 0;
     if (variants.length > 0) {
       try {
         const vBody = await fetchTextWithStrategy(variants[0].url, 'manifest', ctx);
-        encrypted = isAesEncrypted(vBody);
+        const detail = parseMediaPlaylistDetailed(vBody, variants[0].url);
+        encrypted = detail.encrypted;
+        totalDuration = detail.totalDuration;
+        segmentCount = detail.segments.length;
       } catch { /* best effort */ }
     }
 
-    return { variants, encrypted };
+    return { variants, encrypted, totalDuration, segmentCount };
   } catch {
     return { variants: [], encrypted: false };
   }

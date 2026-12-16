@@ -443,8 +443,20 @@
 
   function addSource(rawUrl, videoEl, mime) {
     const url = absoluteUrl(rawUrl);
-    if (!url || found.has(url)) return;
+    if (!url) return;
     if (url.startsWith('blob:')) return; // can't download cross-origin blobs
+
+    // A source is often first seen before the element has loaded metadata
+    // (videoWidth/duration still 0). Refresh those fields on later scans
+    // instead of freezing the empty values from first detection.
+    const existing = found.get(url);
+    if (existing) {
+      if (videoEl?.videoWidth) existing.width = videoEl.videoWidth;
+      if (videoEl?.videoHeight) existing.height = videoEl.videoHeight;
+      if (Number.isFinite(videoEl?.duration) && videoEl.duration > 0) existing.duration = videoEl.duration;
+      if (videoEl?.poster && !existing.poster) existing.poster = videoEl.poster;
+      return;
+    }
 
     const info = {
       url,
@@ -458,6 +470,15 @@
     };
 
     found.set(url, info);
+
+    // The element started playing: drop its stale "pending" placeholder.
+    if (videoEl?.poster) {
+      for (const [key, entry] of found) {
+        if (key.startsWith('pending:') && (entry.poster === videoEl.poster || entry.url === videoEl.poster)) {
+          found.delete(key);
+        }
+      }
+    }
   }
 
   function absoluteUrl(raw) {

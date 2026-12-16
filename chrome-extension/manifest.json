@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Video Downloader",
-  "version": "2.1.0",
+  "name": "Zoomrec Video Downloader",
+  "version": "0.1",
   "description": "Detect, extract, and download video content from web pages for offline viewing.",
   "permissions": [
     "activeTab",

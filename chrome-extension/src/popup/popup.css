@@ -216,6 +216,13 @@ main {
   color: var(--success);
 }
 
+.video-meta .badge-attr {
+  background: rgba(0, 184, 148, 0.12);
+  color: #5fd4bb;
+  text-transform: none;
+  font-size: 11px;
+}
+
 /* ── Iframe extra actions (video ID + referrer) ─────────────────────── */
 
 .iframe-extra-actions {
@@ -251,6 +258,24 @@ main {
 .btn-row {
   display: flex;
   gap: 8px;
+}
+
+.schedule-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.schedule-input {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 6px 8px;
+  color-scheme: dark;
 }
 
 .copy-feedback {

@@ -10,6 +10,7 @@
  * @property {string}      id          — representation ID
  * @property {string}      url         — absolute URL of the media (or template)
  * @property {number}      bandwidth   — bits per second
+ * @property {number|null} frameRate   — frames per second, if declared
  * @property {number|null} width
  * @property {number|null} height
  * @property {string}      codecs
@@ -25,7 +26,8 @@
  *
  * @param {string} xml      — raw MPD XML text
  * @param {string} baseUrl  — base URL used to resolve relative URIs
- * @returns {{ video: DashRepresentation[], audio: DashRepresentation[], hasDrm: boolean }}
+ * @returns {{ video: DashRepresentation[], audio: DashRepresentation[], hasDrm: boolean, duration: number }}
+ *   duration is the presentation duration in seconds (0 when the MPD declares none)
  */
 export function parseMpd(xml, baseUrl) {
   const parser = new DOMParser();
@@ -65,6 +67,7 @@ export function parseMpd(xml, baseUrl) {
         const mimeType = rep.getAttribute('mimeType') || asMime;
         const codecs = rep.getAttribute('codecs') || asCodecs;
         const bandwidth = parseInt(rep.getAttribute('bandwidth'), 10) || 0;
+        const frameRate = parseFloat(rep.getAttribute('frameRate') || as.getAttribute('frameRate')) || null;
         const width = parseInt(rep.getAttribute('width'), 10) || null;
         const height = parseInt(rep.getAttribute('height'), 10) || null;
         const id = rep.getAttribute('id') || '';
@@ -82,6 +85,7 @@ export function parseMpd(xml, baseUrl) {
           id,
           url: repBase,
           bandwidth,
+          frameRate,
           width,
           height,
           codecs,
@@ -108,7 +112,11 @@ export function parseMpd(xml, baseUrl) {
   video.sort((a, b) => b.bandwidth - a.bandwidth);
   audio.sort((a, b) => b.bandwidth - a.bandwidth);
 
-  return { video, audio, hasDrm };
+  // Presentation duration: MPD-level, else first Period. 0 = not declared.
+  const duration = parseDuration(mpd.getAttribute('mediaPresentationDuration') || '')
+    || parseDuration(periods[0]?.getAttribute('duration') || '');
+
+  return { video, audio, hasDrm, duration };
 }
 
 /**
@@ -119,6 +127,13 @@ export function isDashManifest(text) {
 }
 
 // ── Internal helpers ────────────────────────────────────────────────
+
+/** Human-readable label: "1080p" for video, "128k" when only bitrate is known. */
+function buildLabel(width, height, bandwidth, _codecs) {
+  if (height) return `${height}p`;
+  if (bandwidth) return `${Math.round(bandwidth / 1000)}k`;
+  return 'Unknown';
+}
 
 function resolveBaseUrl(element, fallback) {
   const baseEl = element.querySelector(':scope > BaseURL');

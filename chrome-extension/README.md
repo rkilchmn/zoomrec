@@ -1,4 +1,4 @@
-# Video Downloader — Chrome Extension
+# Zoomrec Video Downloader — Chrome Extension
 
 Detect, extract, and download video content from web pages for offline viewing — including cross-origin iframe embeds and AES-128 encrypted HLS/DASH streams. Everything runs locally in the browser: no analytics, no telemetry, no accounts.
 
@@ -10,12 +10,13 @@ Detect, extract, and download video content from web pages for offline viewing �
 - **AES-128 stream decryption** — fetches encryption keys, decrypts segments, and assembles into a single file
 - **DASH (MPD) support** — parses adaptation sets and representations for quality selection
 - Quality selection for multi-variant HLS and multi-representation DASH
+- Stream attributes in the popup when the source declares them: duration/length, resolution (`1920×1080`), bitrate, estimated size (bitrate × duration), frame rate, and codec; direct files also show size and average bitrate (size ÷ duration) when both are known
 - One-click download with real-time segment-level progress tracking
 - **Pause/resume/cancel** for stream assembly downloads
 - **Authentication forwarding** — propagates JWT tokens and session cookies to video platform APIs
 - **DRM detection** — warns when Widevine/PlayReady/FairPlay prevents download
 - Dark-themed popup UI with video thumbnails and metadata
-- Configurable default format, quality, and download location
+- Configurable default format
 - SPA-compatible via MutationObserver for dynamically loaded content
 
 ## Project Structure
@@ -29,8 +30,7 @@ chrome-extension/
 │   ├── content/
 │   │   └── detector.js               # DOM + iframe scanning, MutationObserver
 │   ├── popup/
-│   │   ├── popup.html/css/js         # Main UI with stream progress & DRM warnings
-│   │   ├── terms.html/js             # First-run terms page
+│   │   └── popup.html/css/js         # Main UI with stream progress & DRM warnings
 │   ├── options/
 │   │   ├── options.html/css/js       # Settings page
 │   └── utils/
@@ -69,7 +69,7 @@ Or open `scripts/generate-icons.html` in Chrome and click **Download All Icons**
 **Direct videos:**
 
 1. Navigate to any page with an HTML5 `<video>` tag
-2. Click the Video Downloader icon
+2. Click the Zoomrec Video Downloader icon
 3. The popup lists detected videos with format, quality, and size
 4. Click **Download** to save
 
@@ -84,7 +84,7 @@ Or open `scripts/generate-icons.html` in Chrome and click **Download All Icons**
 ### Debugging
 
 - **Popup**: Right-click the extension icon → Inspect popup
-- **Service worker**: `chrome://extensions/` → Video Downloader → "Inspect views: service worker"
+- **Service worker**: `chrome://extensions/` → Zoomrec Video Downloader → "Inspect views: service worker"
 - **Content script**: Open DevTools on the page → Console
 
 ## Known Limitations

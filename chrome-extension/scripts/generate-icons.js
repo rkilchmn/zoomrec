@@ -2,10 +2,10 @@
 /**
  * generate-icons.js
  *
- * Generates PNG icon files for the Video Downloader Chrome extension.
+ * Generates PNG icon files for the Zoomrec Video Downloader Chrome extension.
  * Produces icons/icon16.png, icons/icon48.png, icons/icon128.png.
  *
- * Orange play icon with purple download arrow.
+ * Bold white letter Z on a dark circle with a blue ring.
  *
  * No external dependencies — writes valid PNG files using raw binary data.
  *
@@ -23,6 +23,9 @@ const FIRE_YELLOW = { r: 0xFF, g: 0xB3, b: 0x47, a: 255 }; // #FFB347
 const ACCENT      = { r: 0x6C, g: 0x5C, b: 0xE7, a: 255 }; // #6C5CE7
 const LIGHT       = { r: 0xA2, g: 0x9B, b: 0xFE, a: 255 }; // #A29BFE
 const BG          = { r: 0x1A, g: 0x1A, b: 0x2E, a: 255 }; // #1a1a2e
+const BLUE        = { r: 0x4A, g: 0x9E, b: 0xFF, a: 255 }; // #4A9EFF
+const BLUE_LIGHT  = { r: 0x2D, g: 0x7D, b: 0xD2, a: 255 }; // #2D7DD2
+const WHITE       = { r: 0xFF, g: 0xFF, b: 0xFF, a: 255 }; // #FFFFFF
 const BG_LIGHT    = { r: 0x1E, g: 0x1E, b: 0x3A, a: 255 }; // #1e1e3a
 
 // ── Tiny PNG encoder (RGBA, no filtering) ────────────────────────────
@@ -274,43 +277,17 @@ function drawIcon(size) {
   fillCircle(buf, s, cx, cy * 0.9, r * 0.3, BG_LIGHT);
   fillCircle(buf, s, cx, cy, r, BG);
 
-  // Circle border — gradient from fire-orange to purple
-  strokeCircle(buf, s, cx, cy, r, Math.max(1.5, s * 0.055), FIRE_ORANGE, ACCENT);
+  // Circle border — Zoomrec blue gradient
+  strokeCircle(buf, s, cx, cy, r, Math.max(1.5, s * 0.055), BLUE, BLUE_LIGHT);
 
-  // Play triangle — fire gradient (orange top → yellow bottom)
-  const px = cx - s * 0.03;
-  const py = cy - s * 0.02;
-  const ph = s * 0.3;
-  const pw = s * 0.26;
-  fillTriangleGradient(buf, s,
-    px - pw * 0.35, py - ph / 2,
-    px + pw * 0.65, py,
-    px - pw * 0.35, py + ph / 2,
-    FIRE_ORANGE, FIRE_YELLOW,
-  );
-
-  // Download arrow (purple accent, bottom-right)
-  const ax = cx + s * 0.16;
-  const ay = cy + s * 0.2;
-  const aw = Math.max(1.2, s * 0.055);
-  const aLen = s * 0.14;
-  const headSize = s * 0.065;
-
-  drawLine(buf, s, ax, ay - aLen, ax, ay, aw, ACCENT);
-  drawLine(buf, s, ax - headSize, ay - headSize, ax, ay, aw, ACCENT);
-  drawLine(buf, s, ax + headSize, ay - headSize, ax, ay, aw, ACCENT);
-  const baseW = s * 0.085;
-  const baseY = ay + Math.max(1, s * 0.03);
-  drawLine(buf, s, ax - baseW, baseY, ax + baseW, baseY, aw, ACCENT);
-
-  // Flame accent (top-left) — only on sizes >= 48
-  if (s >= 48) {
-    const fx = cx - s * 0.22;
-    const fy = cy - s * 0.18;
-    const fh = s * 0.1;
-    const fw = s * 0.055;
-    fillFlame(buf, s, fx, fy, fh, fw, FIRE_ORANGE, s >= 128 ? FIRE_YELLOW : null);
-  }
+  // Bold letter "Z": top bar, diagonal, bottom bar (thick strokes stay
+  // legible even at 16px)
+  const hw = s * 0.21;
+  const hh = s * 0.25;
+  const th = Math.max(2.2, s * 0.12);
+  drawLine(buf, s, cx - hw, cy - hh, cx + hw, cy - hh, th, WHITE);
+  drawLine(buf, s, cx + hw, cy - hh, cx - hw, cy + hh, th, WHITE);
+  drawLine(buf, s, cx - hw, cy + hh, cx + hw, cy + hh, th, WHITE);
 
   return buf;
 }

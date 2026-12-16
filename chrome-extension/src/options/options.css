@@ -38,6 +38,17 @@ section {
   margin-bottom: 18px;
 }
 
+.section-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+  margin-bottom: 10px;
+}
+
+section input + label {
+  margin-top: 10px;
+}
+
 label {
   display: block;
   font-weight: 500;
@@ -46,7 +57,7 @@ label {
   font-size: 13px;
 }
 
-select, input[type="text"] {
+select, input[type="text"], input[type="url"], input[type="password"] {
   width: 100%;
   padding: 8px 10px;
   font-size: 13px;

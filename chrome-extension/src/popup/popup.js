@@ -4,7 +4,12 @@
  * stream assembly with pause/resume.
  */
 
-import { formatBytes, qualityLabel, extFromUrl, extFromMime, filenameFromUrl } from '../utils/formats.js';
+import {
+  formatBytes, qualityLabel, extFromUrl, extFromMime, filenameFromUrl,
+  formatDuration, formatBitrate, estimateBitrate, estimateSize,
+  formatResolution, shortCodec,
+} from '../utils/formats.js';
+import { loadZoomrecSettings } from '../utils/secure_store.js';
 
 // ── DOM refs ────────────────────────────────────────────────────────
 
@@ -25,14 +30,7 @@ const streamProgressElements = new Map();
 // ── Init ────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', () => {
-  // Check if terms have been accepted; redirect to terms page if not
-  chrome.storage.local.get({ termsAccepted: false }, (result) => {
-    if (!result.termsAccepted) {
-      window.location.href = 'terms.html';
-      return;
-    }
-    loadVideos();
-  });
+  loadVideos();
   btnSettings.addEventListener('click', () => chrome.runtime.openOptionsPage());
   btnRescan.addEventListener('click', loadVideos);
 });
@@ -74,15 +72,24 @@ async function loadVideos() {
   // are children of a master manifest — they clutter the UI.
   const SUB_RE = /\/(index|chunklist|media|segment|init|initSection)\d*\.(m3u8|m4i|m4s)(\?|#|$)/i;
 
-  // Deduplicate direct videos by URL.
-  const seen = new Set();
-  const directVideos = [];
+  // Deduplicate direct videos by URL, merging fields from both sources:
+  // the content script knows dimensions/poster/duration, network
+  // interception knows Content-Length size and Content-Type codecs.
+  const byUrl = new Map();
   for (const v of [...contentVideos, ...networkVideos]) {
-    if (seen.has(v.url)) continue;
     if (SUB_RE.test(v.url)) continue; // skip sub-resources
-    seen.add(v.url);
-    directVideos.push(v);
+    const kept = byUrl.get(v.url);
+    if (!kept) {
+      byUrl.set(v.url, v);
+      continue;
+    }
+    for (const f of ['size', 'codecs', 'width', 'height', 'duration', 'poster', 'mime']) {
+      if ((kept[f] == null || kept[f] === '') && v[f] != null && v[f] !== '') kept[f] = v[f];
+    }
+    if (v.type === 'stream') kept.type = 'stream';
   }
+  const seen = new Set(byUrl.keys());
+  const directVideos = [...byUrl.values()];
 
   // Deduplicate iframes, merge network referrers
   const iframeSeen = new Set();
@@ -137,11 +144,20 @@ function renderVideoItem(video, idx, tabId) {
   const isPending = video.type === 'pending';
   const ext = isPending ? '' : (extFromUrl(video.url) || extFromMime(video.mime) || 'mp4');
   const quality = qualityLabel(video.width, video.height);
-  const size = video.size ? formatBytes(video.size) : '';
   const title = video.title || (isPending ? 'Video (not yet playing)' : filenameFromUrl(video.url, ext));
   const isHls = ext === 'm3u8';
   const isDash = ext === 'mpd';
   const isStream = isHls || isDash;
+  // Stream "size" from Content-Length is just the playlist text — only
+  // show real file sizes for direct downloads.
+  const size = !isStream && video.size ? formatBytes(video.size) : '';
+  const resolution = formatResolution(video.width, video.height);
+  const duration = formatDuration(video.duration);
+  const bitrate = !isStream
+    ? formatBitrate(estimateBitrate(video.size, video.duration))
+    : null;
+  const codec = shortCodec(video.codecs)
+    || shortCodec((video.mime || '').match(/codecs=["']?([^"';]+)/i)?.[1]);
   const itemId = `vid-${idx}`;
 
   if (isStream) li.classList.add('stream-item');
@@ -166,7 +182,11 @@ function renderVideoItem(video, idx, tabId) {
     if (isStream) metaHtml += '<span class="badge badge-stream">STREAM</span>';
   }
   if (quality) metaHtml += `<span>${escapeHtml(quality)}</span>`;
-  if (size) metaHtml += `<span>${escapeHtml(size)}</span>`;
+  if (resolution && resolution !== quality) metaHtml += `<span class="badge badge-attr" title="Resolution">${escapeHtml(resolution)}</span>`;
+  if (duration) metaHtml += `<span class="badge badge-attr" title="Duration">${escapeHtml(duration)}</span>`;
+  if (size) metaHtml += `<span class="badge badge-attr" title="File size">${escapeHtml(size)}</span>`;
+  if (bitrate) metaHtml += `<span class="badge badge-attr" title="Average bitrate">${escapeHtml(bitrate)}</span>`;
+  if (codec) metaHtml += `<span class="badge badge-attr" title="Codec">${escapeHtml(codec)}</span>`;
 
   li.innerHTML = `
     <div class="video-info">
@@ -234,8 +254,6 @@ function renderIframeItem(iframe, idx, tabId) {
   // Check if we have video ID and referrer info
   const hasVideoId = iframe.videoId && iframe.videoIdPlatform;
   const referrer = primaryReferrer(iframe);
-  const platformUrl = buildPlatformUrl(iframe);
-  const ytDlpCmd = hasVideoId ? `yt-dlp --referer "${referrer}" "${platformUrl}"` : '';
   const networkReferrer = iframe.networkReferrer || null;
   const showNetworkReferrer = networkReferrer && networkReferrer !== referrer;
 
@@ -278,7 +296,10 @@ function renderIframeItem(iframe, idx, tabId) {
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-sm btn-secondary copy-referrer" data-referrer="${escapeHtml(referrer)}">Copy Referrer</button>
-          <button type="button" class="btn btn-sm btn-secondary copy-command" data-command="${escapeHtml(ytDlpCmd)}">Copy yt-dlp</button>
+        </div>
+        <div class="schedule-row">
+          <input type="datetime-local" class="schedule-input" aria-label="Download scheduled for">
+          <button type="button" class="btn btn-sm btn-primary create-event-btn">Create Video Download Event</button>
         </div>
         <div class="copy-feedback"></div>
       </div>
@@ -304,10 +325,9 @@ function renderIframeItem(iframe, idx, tabId) {
       await copyToClipboard(e.target.dataset.referrer);
       showFeedback(e.target, 'Referrer copied!');
     });
-    li.querySelector('.copy-command')?.addEventListener('click', async (e) => {
-      await copyToClipboard(e.target.dataset.command);
-      showFeedback(e.target, 'yt-dlp command copied!');
-    });
+    const scheduleInput = li.querySelector('.schedule-input');
+    if (scheduleInput) scheduleInput.value = localInputValue(new Date());
+    li.querySelector('.create-event-btn')?.addEventListener('click', (e) => createVideoDownloadEvent(iframe, li, e.currentTarget));
   }
 }
 
@@ -379,6 +399,53 @@ async function onResolveIframe(iframe, itemId, tabId, li) {
   }
 }
 
+// ── Stream attribute helpers ─────────────────────────────────────────
+
+/** Append attribute chips (duration, resolution, …) to a card's meta line. */
+function appendMetaBadges(selectEl, texts) {
+  const metaEl = selectEl.closest('.video-item')?.querySelector('.video-meta');
+  if (!metaEl) return;
+  for (const t of texts) {
+    if (!t) continue;
+    if ([...metaEl.children].some(c => c.textContent === t)) continue;
+    const span = document.createElement('span');
+    span.className = 'badge badge-attr';
+    span.textContent = t;
+    metaEl.appendChild(span);
+  }
+}
+
+/** Card-meta chips describing one variant/representation (usually the top one). */
+function topVariantBadges(v, durationSec) {
+  const est = estimateSize(v.averageBandwidth || v.bandwidth, durationSec);
+  return [
+    formatDuration(durationSec),
+    formatResolution(v.width, v.height),
+    formatBitrate(v.averageBandwidth || v.bandwidth),
+    est ? `~${formatBytes(est)}` : null,
+    shortCodec(v.codecs),
+  ];
+}
+
+/**
+ * One quality-dropdown line from whatever attributes the manifest declares,
+ * e.g. "1080p · 1920×1080 · 4.5 Mbps · ~312 MB · H.264".
+ * Works for both HLS variants and DASH representations.
+ */
+function variantOptionText(v, durationSec) {
+  const parts = [v.label || 'Unknown'];
+  const res = formatResolution(v.width, v.height);
+  if (res) parts.push(res);
+  const bitrate = formatBitrate(v.averageBandwidth || v.bandwidth);
+  if (bitrate) parts.push(bitrate);
+  if (v.frameRate) parts.push(`${v.frameRate}fps`);
+  const est = estimateSize(v.averageBandwidth || v.bandwidth, durationSec);
+  if (est) parts.push(`~${formatBytes(est)}`);
+  const codec = shortCodec(v.codecs);
+  if (codec) parts.push(codec);
+  return parts.join(' · ');
+}
+
 // ── HLS quality dropdown ────────────────────────────────────────────
 
 async function expandHlsQualities(video, itemId, tabId) {
@@ -409,17 +476,23 @@ async function expandHlsQualities(video, itemId, tabId) {
       }
     }
 
+    const durationText = formatDuration(result?.totalDuration);
+
     if (variants.length <= 1) {
+      // No dropdown, but still surface what the manifest declares.
+      const only = variants[0];
+      appendMetaBadges(select, only ? topVariantBadges(only, result?.totalDuration) : [durationText]);
       select.remove();
       return;
     }
+    // Card shows the top variant's attributes; dropdown lists every variant.
+    appendMetaBadges(select, topVariantBadges(variants[0], result?.totalDuration));
 
     select.innerHTML = '';
     for (const v of variants) {
       const opt = document.createElement('option');
       opt.value = v.url;
-      opt.textContent = v.label + (v.height ? ` (${v.width}x${v.height})` : '') +
-        (v.bandwidth ? ` - ${(v.bandwidth / 1000000).toFixed(1)} Mbps` : '');
+      opt.textContent = variantOptionText(v, result?.totalDuration);
       select.appendChild(opt);
     }
   } catch {
@@ -447,17 +520,22 @@ async function expandDashQualities(video, itemId, tabId) {
     }
 
     const reps = result?.video || [];
+    const durationText = formatDuration(result?.duration);
+
     if (reps.length <= 1) {
+      const only = reps[0];
+      appendMetaBadges(select, only ? topVariantBadges(only, result?.duration) : [durationText]);
       select.remove();
       return;
     }
+    appendMetaBadges(select, topVariantBadges(reps[0], result?.duration));
 
     select.innerHTML = '';
     for (const r of reps) {
       const opt = document.createElement('option');
       opt.value = r.id;
       opt.dataset.url = video.url; // MPD URL
-      opt.textContent = r.label;
+      opt.textContent = variantOptionText(r, result?.duration);
       select.appendChild(opt);
     }
   } catch {
@@ -720,6 +798,87 @@ function buildPlatformUrl(iframe) {
     return `https://player.vimeo.com/video/${iframe.videoId}`;
   }
   return iframe?.url || '';
+}
+
+// ── Zoomrec video download event creation ───────────────────────────
+
+const ZOOMREC_EVENT_TYPE_VIDEO_DOWNLOAD = 3;
+const ZOOMREC_DOWNLOAD_DURATION_MIN = 120;
+
+// Server DATETIME_FORMAT is "%d/%m/%Y %H:%M" in the event timezone; the
+// picker and the event timezone are both the browser's local timezone.
+function formatZoomrecDtstart(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function localInputValue(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function buildVideoDownloadPayload(iframe, userKey, when, timezone) {
+  return {
+    type: ZOOMREC_EVENT_TYPE_VIDEO_DOWNLOAD,
+    title: iframe.title || `${iframe.videoIdPlatform || 'Video'} ${iframe.videoId}`,
+    dtstart: formatZoomrecDtstart(when),
+    timezone,
+    duration: ZOOMREC_DOWNLOAD_DURATION_MIN,
+    id: String(iframe.videoId),
+    url: buildPlatformUrl(iframe),
+    user_key: userKey,
+    // No "postprocess" entry: the server fills it from config/email_types.yaml (zoom_ics).
+    instruction: JSON.stringify({
+      process: [{
+        video_download: {
+          platform: iframe.videoIdPlatform || '',
+          'video-id': String(iframe.videoId),
+          'embed-url': iframe.url || '',
+          referrer: primaryReferrer(iframe),
+          'page-url': iframe.videoIdReferrer || '',
+        },
+      }],
+    }),
+  };
+}
+
+async function createVideoDownloadEvent(iframe, li, btn) {
+  try {
+    const s = await loadZoomrecSettings();
+    if (!s.serverUrl || !s.apiKey) {
+      showFeedback(btn, 'Set Zoomrec server address and API key in Settings first.');
+      return;
+    }
+    const input = li.querySelector('.schedule-input');
+    const when = input?.value ? new Date(input.value) : new Date();
+    if (Number.isNaN(when.getTime())) {
+      showFeedback(btn, 'Invalid scheduled date/time.');
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Creating\u2026';
+    const baseUrl = s.serverUrl.replace(/\/+$/, '');
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    // External API determines the owner from the API key (user_key is overridden server-side)
+    const payload = buildVideoDownloadPayload(iframe, '', when, timezone);
+    const resp = await fetch(`${baseUrl}/external/event`, {
+      method: 'POST',
+      headers: { 'X-API-Key': s.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let detail = '';
+      try { detail = (await resp.json())?.error || ''; } catch { /* ignore */ }
+      throw new Error(`Server returned ${resp.status}${detail ? ': ' + detail : ''}`);
+    }
+    showFeedback(btn, `Video download event created for ${payload.dtstart}.`);
+    btn.textContent = 'Event Created';
+  } catch (err) {
+    console.error('[VideoDownloader Popup] Create video download event failed:', err);
+    showFeedback(btn, `Failed: ${err.message}`);
+    btn.disabled = false;
+    btn.textContent = 'Create Video Download Event';
+  }
 }
 
 async function copyToClipboard(text) {
