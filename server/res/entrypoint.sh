@@ -20,6 +20,9 @@ echo "SERVER_URL=${SERVER_URL}" >> /etc/environment
 echo "SERVER_USERNAME=${SERVER_USERNAME}" >> /etc/environment
 echo "SERVER_PASSWORD=${SERVER_PASSWORD}" >> /etc/environment
 
+# Detect outdated Temporal SQLite schema (pre-1.31 DBs) and recreate with backup if needed
+python3 ${HOME}/shared/temporal_db_upgrade.py ${HOME}/data/temporaldb-server || echo "WARNING: temporal DB upgrade check failed; continuing startup" >&2
+
 # Start temporal server with db backend --ui-ip 0.0.0.0 is to expose UI outside docker for debugging
 /home/zoomrec/.temporalio/bin/temporal server start-dev \
   --search-attribute Event_Key=Keyword \

@@ -1,0 +1,38 @@
+# Post-processing pipelines for VIDEO_DOWNLOAD events created via the
+# external API (POST /external/event, customer API key).
+#
+# Resolution order (first match wins):
+#   1. users.<login>.domains.<domain>   (longest matching referrer domain)
+#   2. users.<login>.default
+#   3. default                          (global)
+#   4. zoom_ics postprocess from config/email_types.yaml
+#
+# Users may be keyed by login (as below) or by user_key.
+# Domain keys match the referrer host exactly or as a parent domain
+# (e.g. "vimeo.com" matches "player.vimeo.com", and a more specific
+# "player.vimeo.com" key wins over "vimeo.com").
+# Copy this file to config/video_download.yaml and adjust to your setup.
+
+default:
+  postprocess:
+    - transcribe: {}
+    - upload:
+        delete: true
+
+users:
+  johndoe:
+    default:
+      postprocess:
+        - transcribe: {}
+        - upload:
+            delete: true
+    domains:
+      vimeo.com:
+        postprocess:
+          - transcribe: {}
+          - upload:
+              delete: true
+      youtube.com:
+        postprocess:
+          - upload:
+              delete: true

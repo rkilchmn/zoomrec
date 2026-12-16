@@ -5,6 +5,7 @@ import psutil
 import random
 import signal
 import subprocess
+import sys
 import time
 import atexit
 import shlex
@@ -13,13 +14,13 @@ from pathlib import Path
 from datetime import datetime
 import asyncio
 
-from shared.events import Events, EventType, EventField, EventStatus, EventInstructionAttribute, EventInstructionProcess, INSTRUCTION_JOIN_DISPLAY_NAME, INSTRUCTION_JOIN_AUDIO
+from shared.events import Events, EventType, EventField, EventStatus, EventInstructionAttribute, EventInstructionProcess, INSTRUCTION_JOIN_DISPLAY_NAME, INSTRUCTION_JOIN_AUDIO, INSTRUCTION_VIDEO_DOWNLOAD_PLATFORM, INSTRUCTION_VIDEO_DOWNLOAD_REFERRER, INSTRUCTION_VIDEO_DOWNLOAD_PAGE_URL
 from shared.events_api import EventAPI
 from shared.users_api import UserAPI
 from shared.utilities import start_debug, end_process, convert_to_safe_filename, create_unique_filename, start_logging, format_template, notify_low_disk_space
 import shared.constants as constants
 from client.automation import Automation
-from client.postprocessing import schedulePostprocess, triggerPostprocessContinuation
+from client.postprocessing import schedulePostprocess, triggerPostprocessContinuation, scheduleVideoDownload
 
 start_logging(constants.LOG_CLIENT_FILENAME)
 start_debug(constants.DEBUG_MODULE_ZOOMREC_CLIENT, os.getenv('DEBUG_PORT_CLIENT'))
@@ -75,6 +76,7 @@ def getIntEnv( env_str, default_value):
 
 LEAD_TIME_SEC = getIntEnv( 'LEAD_TIME_SEC', 60) # start meeting x secs before official start date
 TRAIL_TIME_SEC = getIntEnv( 'TRAIL_TIME_SEC', 300) # end meeting x secs after official end date
+DOWNLOAD_DEFER_BEFORE_ZOOM_SEC = getIntEnv( 'DOWNLOAD_DEFER_BEFORE_ZOOM_SEC', 900) # do not start a video download if a Zoom meeting starts within this window
 
 # client mode (get meetings from server)
 SERVER_USERNAME = os.getenv('SERVER_USERNAME')
@@ -443,6 +445,91 @@ async def join(event_key, dtstart_instance, dtend_instance, dtstart_instance_lea
         logging.error(f"Error joining event: {e}", exc_info=True)
         return False
 
+async def download_event(event_key, dtstart_instance, dtend_instance, dtstart_instance_lead, dtend_instance_trail):
+    """Claim a VIDEO_DOWNLOAD event and start its VideoDownloadWorkflow.
+
+    The yt-dlp download and postprocessing run inside Temporal
+    (client/postprocessing.py VideoDownloadWorkflow); this client only
+    claims the event and schedules that workflow.
+    """
+    try:
+        with EventAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as event_api:
+            found_events = event_api.get(filters=[[EventField.KEY.value, "=", event_key]])
+            if not found_events:
+                logging.error(f"Video download event not found: '{event_key}'")
+                return False
+            event = found_events[0]
+            if int(event[EventField.STATUS.value]) == int(EventStatus.SCHEDULED.value):
+                if not event[EventField.ASSIGNED.value]:
+                    event[EventField.ASSIGNED.value] = CLIENT_ID
+                elif event[EventField.ASSIGNED.value] != CLIENT_ID:
+                    logging.warning(f"{Events.nameStr(event)} already assigned to another client: '{event[EventField.ASSIGNED.value]}'")
+                    return False
+
+                event[EventField.ASSIGNED_TIMESTAMP.value] = Events.now(event).isoformat()
+                try:
+                    event_api.update(event)
+                except Exception as e:
+                    logging.error(f"Error updating event: {e}")
+                    return False
+
+            if int(event[EventField.STATUS.value]) == int(EventStatus.ENDED.value):
+                logging.info(f"Video download event already ended: {Events.nameStr(event)}")
+                return True
+
+            meet_url = event[EventField.URL.value]
+            # add instance datetimes (needed by basename template and postprocessing)
+            event['dtstart_instance'] = dtstart_instance
+            event['dtend_instance'] = dtend_instance
+            event['dtstart_instance_lead'] = dtstart_instance_lead
+            event['dtend_instance_trail'] = dtend_instance_trail
+
+            process_instructions = Events.get_instruction_attribute(EventInstructionAttribute.PROCESS, event)
+            referrer = get_instruction_config(process_instructions, EventInstructionProcess.VIDEO_DOWNLOAD.value, INSTRUCTION_VIDEO_DOWNLOAD_REFERRER, None)
+            page_url = get_instruction_config(process_instructions, EventInstructionProcess.VIDEO_DOWNLOAD.value, INSTRUCTION_VIDEO_DOWNLOAD_PAGE_URL, None)
+            platform = get_instruction_config(process_instructions, EventInstructionProcess.VIDEO_DOWNLOAD.value, INSTRUCTION_VIDEO_DOWNLOAD_PLATFORM, "")
+
+            info_str = f"Downloading video event with title: '{event[EventField.TITLE.value]}' ({platform})"
+            logging.info(info_str)
+            print_console(info_str)
+
+            basename_template = os.getenv('BASENAME_TEMPLATE', constants.DEFAULT_BASENAME_TEMPLATE)
+            event_basename = convert_to_safe_filename(format_template(template=basename_template, data=event))
+            filename = os.path.join(REC_PATH, create_unique_filename(REC_PATH, event_basename, constants.VIDEO_EXTENSION))
+            recording_basename = os.path.splitext(os.path.basename(filename))[0]
+
+            min_disk_size = os.getenv(constants.MIN_FREE_DISK_SPACE, constants.DEFAULT_MIN_FREE_DISK_SPACE)
+            context = f"Video download for {Events.nameStr(event)} may be impacted."
+            notify_low_disk_space(event.get('user_key'), REC_PATH, min_disk_size, context, SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD)
+
+            try:
+                event[EventField.STATUS.value] = EventStatus.PROCESS.value
+                event[EventField.ASSIGNED_TIMESTAMP.value] = Events.now(event).isoformat()
+                event_api.update(event)
+            except Exception as e:
+                logging.error(f"Error updating event: {e}")
+
+            postprocess = Events.get_instruction_attribute(EventInstructionAttribute.POSTPROCESS, event)
+            if not isinstance(postprocess, list):
+                postprocess = []
+            handle = await scheduleVideoDownload(meet_url, referrer, filename, recording_basename, event, CLIENT_ID, postprocess, page_url=page_url)
+            if handle is None:
+                logging.error(f"Failed to schedule video download workflow for {Events.nameStr(event)} (Temporal unavailable); will retry when claimed again")
+                return False
+            logging.info(f"Scheduled video download workflow id: '{handle.id}'")
+
+            try:
+                event[EventField.STATUS.value] = EventStatus.POSTPROCESS.value
+                event[EventField.ASSIGNED_TIMESTAMP.value] = Events.now(event).isoformat()
+                event_api.update(event)
+            except Exception as e:
+                logging.error(f"Error updating event status to POSTPROCESS: {e}")
+
+            return True
+    except Exception as e:
+        logging.error(f"Error downloading video event: {e}", exc_info=True)
+        return False
+
 def exit_process_by_name(name):
     list_of_process_ids = find_process_id_by_name(name)
     if len(list_of_process_ids) > 0:
@@ -481,6 +568,12 @@ def print_console(message, no_scroll=True):
     else:
         print(padded_message, flush=True)
 
+def _convert_next_event_times(next_event):
+    if next_event:
+        for field in ('dtstart_instance', 'dtend_instance', 'dtstart_instance_lead', 'dtend_instance_trail', 'dtnow'):
+            next_event[field] = Events.replaceTimezone(datetime.fromisoformat(next_event[field]), next_event['timezone'])
+    return next_event
+
 async def main():
     # start postprocessing worker
     start_postprocessing()
@@ -490,29 +583,37 @@ async def main():
         while True:
             try:      
                 next_event = event_api.get_next(CLIENT_ID, EventType.ZOOM.value, LEAD_TIME_SEC, TRAIL_TIME_SEC)
-                if next_event:  
-                    #  convert from iso and apply timezone
-                    next_event['dtstart_instance'] = Events.replaceTimezone(datetime.fromisoformat(next_event['dtstart_instance']), next_event['timezone'])
-                    next_event['dtend_instance'] = Events.replaceTimezone(datetime.fromisoformat(next_event['dtend_instance']), next_event['timezone'])
-                    next_event['dtstart_instance_lead'] = Events.replaceTimezone(datetime.fromisoformat(next_event['dtstart_instance_lead']), next_event['timezone'])
-                    next_event['dtend_instance_trail'] = Events.replaceTimezone(datetime.fromisoformat(next_event['dtend_instance_trail']), next_event['timezone'])
-                    next_event['dtnow'] = Events.replaceTimezone(datetime.fromisoformat(next_event['dtnow']), next_event['timezone'])
-                            
+                next_event = _convert_next_event_times(next_event)
+
                 if next_event and next_event['dtstart_instance_lead'] <= next_event['dtnow'] and next_event['dtnow'] <= next_event['dtend_instance_trail']:
-                    await join( next_event[EventField.KEY.value], next_event['dtstart_instance'], next_event['dtend_instance'], next_event['dtstart_instance_lead'], next_event['dtend_instance_trail'])  
-                else:                  
-                    for _ in range(constants.INTERVAL_CHECK_NEXT_EVENT):
-                        if next_event:
-                            next_event['dtnow'] = Events.now( next_event)
-                            time_diff = next_event["dtstart_instance_lead"] - next_event["dtnow"]
-                            if time_diff.total_seconds() > 0: # for short time when updating this becomes negative
-                                formatted_time = str(time_diff).split(".")[0]  # Removes microseconds
-                                print_console(f"Next event with title: '{next_event[EventField.TITLE.value]}' starts in {formatted_time}")
-                        else:
-                            print_console("No upcoming events")
-                        
-                        time.sleep(1)
-                
+                    await join( next_event[EventField.KEY.value], next_event['dtstart_instance'], next_event['dtend_instance'], next_event['dtstart_instance_lead'], next_event['dtend_instance_trail'])
+                    continue
+
+                # No Zoom meeting due now: offer video downloads, unless a Zoom
+                # meeting starts within the guard window (a download cannot be
+                # preempted once started).
+                zoom_starting_soon = bool(next_event and (next_event['dtstart_instance_lead'] - next_event['dtnow']).total_seconds() <= DOWNLOAD_DEFER_BEFORE_ZOOM_SEC)
+                next_download = None
+                if not zoom_starting_soon:
+                    next_download = event_api.get_next(CLIENT_ID, EventType.VIDEO_DOWNLOAD.value, 0, TRAIL_TIME_SEC)
+                    next_download = _convert_next_event_times(next_download)
+
+                if next_download and next_download['dtstart_instance_lead'] <= next_download['dtnow'] and next_download['dtnow'] <= next_download['dtend_instance_trail']:
+                    await download_event( next_download[EventField.KEY.value], next_download['dtstart_instance'], next_download['dtend_instance'], next_download['dtstart_instance_lead'], next_download['dtend_instance_trail'])
+                    continue
+
+                display_event = next_event or next_download
+                for _ in range(constants.INTERVAL_CHECK_NEXT_EVENT):
+                    if display_event:
+                        display_event['dtnow'] = Events.now( display_event)
+                        time_diff = display_event["dtstart_instance_lead"] - display_event["dtnow"]
+                        if time_diff.total_seconds() > 0: # for short time when updating this becomes negative
+                            formatted_time = str(time_diff).split(".")[0]  # Removes microseconds
+                            print_console(f"Next event with title: '{display_event[EventField.TITLE.value]}' starts in {formatted_time}")
+                    else:
+                        print_console("No upcoming events")
+
+                    time.sleep(1)
             except Exception as e:
                 logging.error(f"Monitoring event error: {str(e)}")
                 print_console(f"Monitoring event error: {e}")

@@ -77,6 +77,9 @@ pactl load-module module-remap-source master=microphone.monitor source_name=micr
 # Set microphone Volume
 pactl set-source-volume 3 60%
 
+# Detect outdated Temporal SQLite schema (pre-1.31 DBs) and recreate with backup if needed
+python3 ${HOME}/shared/temporal_db_upgrade.py ${HOME}/data/temporaldb || echo "WARNING: temporal DB upgrade check failed; continuing startup" >&2
+
 # start temporal server with db backend --ui-ip 0.0.0.0 is to expose UI outside docker for debugging
 /home/zoomrec/.temporalio/bin/temporal server start-dev \
   --search-attribute Event_Key=Keyword \

@@ -5,13 +5,16 @@ from datetime import datetime, timezone, timedelta
 import os.path
 import glob
 from typing import Any, Dict, List, Optional, Set, TypeVar, Union, Tuple
-from shared.events import Events, EventStatus, EventField, SQLLiteEvents, EventType
-from urllib.parse import unquote, quote
+from shared.events import Events, EventStatus, EventField, SQLLiteEvents, EventType, EventInstructionAttribute, EventInstructionProcess
+from urllib.parse import unquote, quote, urlparse
 from shared.users import SQLLiteUser, Users, UserField
 from shared.access import SQLLiteAccess, AccessField, AccessType, Access
+from shared.api_keys import SQLLiteApiKeys, ApiKeys, ApiKeyField, ApiKeyStatus, ApiKeyScope
+from shared.password import verify_password, hash_password
 from shared import constants
 import logging
 import json
+import yaml
 import mimetypes
 
 from shared.utilities import start_debug
@@ -77,6 +80,15 @@ ALLOWED_FILTER_FIELDS = frozenset({
     AccessField.DELETE_ON_EXPIRE.value,
     AccessField.CREATED_TIMESTAMP.value,
     AccessField.LAST_UPDATED_TIMESTAMP.value,
+    # API key fields
+    ApiKeyField.KEY.value,
+    ApiKeyField.USER_KEY.value,
+    ApiKeyField.KEY_HASH.value,
+    ApiKeyField.SCOPE.value,
+    ApiKeyField.STATUS.value,
+    ApiKeyField.EXPIRES_AT.value,
+    ApiKeyField.CREATED_TIMESTAMP.value,
+    ApiKeyField.LAST_UPDATED_TIMESTAMP.value,
 })
 
 
@@ -420,6 +432,9 @@ def access_state_changed_callback(old_access, new_access):
 # Initialize access manager with callback
 access_persistence = SQLLiteAccess(ZOOMREC_DB_PATH, stateChanged=access_state_changed_callback)
 
+# API keys for the external-facing API (customer-specific keys, see /external/event)
+api_keys = SQLLiteApiKeys(ZOOMREC_DB_PATH)
+
 
 def render_notify_access_template(access, action_type, html=True):
     """
@@ -676,6 +691,142 @@ def validate_access():
         app.logger.error(f"Error in validate_access: {str(e)}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
+
+def _load_zoom_ics_postprocess():
+    """Postprocess steps from the zoom_ics entry in config/email_types.yaml, or None."""
+    try:
+        path = os.path.join(os.getenv('ZOOMREC_HOME', ''), constants.EMAIL_CONFIG_FILE)
+        with open(path, 'r', encoding='utf-8') as f:
+            config = yaml.safe_load(f)
+        for entry in (config or {}).get('emails', []) or []:
+            if entry.get('type') != 'zoom_ics':
+                continue
+            # instruction_value may sit on the entry or nested under sections[]
+            candidates = [entry.get('instruction_value')]
+            candidates += [s.get('instruction_value') for s in entry.get('sections') or []]
+            for instruction in candidates:
+                postprocess = (instruction or {}).get('postprocess')
+                if postprocess:
+                    # deep copy via JSON round-trip (YAML values may not be JSON-native)
+                    return json.loads(json.dumps(postprocess))
+    except Exception as e:
+        app.logger.warning(f"Could not load postprocess from email_types.yaml: {e}")
+    return None
+
+def _fill_video_download_postprocess(event):
+    """For VIDEO_DOWNLOAD events without postprocess steps, copy them from email_types.yaml (zoom_ics)."""
+    try:
+        if not event or int(event.get(EventField.TYPE.value, 0)) != EventType.VIDEO_DOWNLOAD.value:
+            return event
+        raw = event.get(EventField.INSTRUCTION.value)
+        instruction = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+        if not isinstance(instruction, dict):
+            instruction = {}
+        if instruction.get(EventInstructionAttribute.POSTPROCESS.value):
+            return event
+        postprocess = _load_zoom_ics_postprocess()
+        if postprocess:
+            instruction[EventInstructionAttribute.POSTPROCESS.value] = postprocess
+            event[EventField.INSTRUCTION.value] = json.dumps(instruction)
+    except Exception as e:
+        app.logger.warning(f"Could not fill video_download postprocess: {e}")
+    return event
+
+def _load_video_download_config():
+    """Parsed config/video_download.yaml, or {} if missing/unreadable."""
+    try:
+        path = os.path.join(os.getenv('ZOOMREC_HOME', ''), constants.VIDEO_DOWNLOAD_CONFIG_FILE)
+        with open(path, 'r', encoding='utf-8') as f:
+            config = yaml.safe_load(f)
+        return config if isinstance(config, dict) else {}
+    except Exception as e:
+        app.logger.warning(f"Could not load video_download.yaml: {e}")
+        return {}
+
+def _postprocess_from_config_entry(entry):
+    if isinstance(entry, dict):
+        postprocess = entry.get(EventInstructionAttribute.POSTPROCESS.value)
+        if postprocess:
+            # deep copy via JSON round-trip (YAML values may not be JSON-native)
+            return json.loads(json.dumps(postprocess))
+    return None
+
+def _resolve_video_download_postprocess(config, login, user_key, referrer_host, platform_host=None):
+    """Per-user/per-domain postprocess (matched against the referrer host,
+    then the video platform host), then per-user default, then global
+    default, then the zoom_ics postprocess from email_types.yaml."""
+    users_config = (config or {}).get('users') or {}
+    user_entry = None
+    for candidate in (user_key, login):
+        if candidate and candidate in users_config:
+            user_entry = users_config[candidate]
+            break
+    if isinstance(user_entry, dict):
+        for host in (referrer_host, platform_host):
+            if not host:
+                continue
+            best = None
+            best_len = -1
+            for domain, entry in (user_entry.get('domains') or {}).items():
+                d = str(domain).lower().strip('.')
+                if (host == d or host.endswith('.' + d)) and len(d) > best_len:
+                    postprocess = _postprocess_from_config_entry(entry)
+                    if postprocess:
+                        best = postprocess
+                        best_len = len(d)
+            if best:
+                return best
+        postprocess = _postprocess_from_config_entry(user_entry.get('default'))
+        if postprocess:
+            return postprocess
+    postprocess = _postprocess_from_config_entry((config or {}).get('default'))
+    if postprocess:
+        return postprocess
+    return _load_zoom_ics_postprocess()
+
+def _apply_video_download_config_postprocess(event, user_key):
+    """Set instruction.postprocess from video_download.yaml (per user/domain) for external events."""
+    try:
+        raw = event.get(EventField.INSTRUCTION.value)
+        instruction = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+        if not isinstance(instruction, dict):
+            instruction = {}
+        referrer = None
+        platform = None
+        for step in instruction.get(EventInstructionAttribute.PROCESS.value) or []:
+            if isinstance(step, dict) and EventInstructionProcess.VIDEO_DOWNLOAD.value in step:
+                config_step = step[EventInstructionProcess.VIDEO_DOWNLOAD.value] or {}
+                referrer = config_step.get('referrer')
+                platform = config_step.get('platform')
+                break
+        referrer_host = None
+        if referrer and referrer != 'unknown':
+            referrer_host = urlparse(referrer).hostname
+        platform_host = platform.lower() if platform else None
+        login = None
+        try:
+            found = users.get(filters=[[UserField.KEY.value, '=', user_key]])
+            if found:
+                login = found[0].get(UserField.LOGIN.value)
+        except Exception:
+            pass
+        postprocess = _resolve_video_download_postprocess(
+            _load_video_download_config(), login, user_key,
+            referrer_host.lower() if referrer_host else None, platform_host)
+        if postprocess:
+            instruction[EventInstructionAttribute.POSTPROCESS.value] = postprocess
+            event[EventField.INSTRUCTION.value] = json.dumps(instruction)
+    except Exception as e:
+        app.logger.warning(f"Could not resolve video_download postprocess: {e}")
+    return event
+
+def _public_api_key(record):
+    """API key record safe to return: no hash, with effective (expiry-aware) status."""
+    public = dict(record)
+    public.pop(ApiKeyField.KEY_HASH.value, None)
+    public[ApiKeyField.STATUS.value] = ApiKeys.effective_status(public)
+    return public
+
 # create event
 # curl -u myuser:mypassword \
 #   -X POST \
@@ -698,7 +849,7 @@ def validate_access():
 @basic_auth.required
 def create_event():
     try:
-        event = request.json
+        event = _fill_video_download_postprocess(request.json)
         event = events.create( event)
         return jsonify(event), 200 
     except Exception as e:
@@ -785,6 +936,123 @@ def get_event():
 #     event_type=1&\
 #     lead_time_sec=60&\
 #     trail_time_sec=300"
+# --- API key management (admin, shared Basic auth) ---
+# Dummy bcrypt hash so credential checks take equally long for unknown logins
+_DUMMY_PASSWORD_HASH = hash_password('dummy-password-for-timing')
+
+@app.route(f"{constants.ROUTE_API_KEY}", methods=['POST'])
+def create_api_key():
+    """Create an API key for the authenticated user.
+
+    The payload carries the user's own login + password; the user is looked
+    up by login and the password verified against its stored hash before
+    anything is applied. Only then is a key issued for that user.
+    """
+    try:
+        data = request.json or {}
+        login = data.get(UserField.LOGIN.value)
+        plain_password = data.get(UserField.PASSWORD.value)
+        if not login or plain_password is None:
+            return jsonify({"error": "login and password are required"}), 400
+        if not isinstance(plain_password, str):
+            return jsonify({"error": "password must be a string"}), 400
+
+        found = users.get(filters=[[UserField.LOGIN.value, '=', login]])
+        user = found[0] if found else None
+        # always run a bcrypt check (dummy hash for unknown logins) so the
+        # response time does not reveal whether the login exists
+        password_ok = verify_password(plain_password,
+                                      user[UserField.PASSWORD.value] if user else _DUMMY_PASSWORD_HASH)
+        if not user or not password_ok:
+            return jsonify({"error": "Invalid credentials"}), 401
+
+        raw_key = ApiKeys.generate_raw_key()
+        record = {
+            ApiKeyField.USER_KEY.value: user[UserField.KEY.value],
+            ApiKeyField.KEY_HASH.value: ApiKeys.hash_key(raw_key),
+            ApiKeyField.SCOPE.value: data.get(ApiKeyField.SCOPE.value) or ApiKeyScope.CREATE_EVENT.value,
+            ApiKeyField.STATUS.value: data.get(ApiKeyField.STATUS.value) or ApiKeyStatus.ACTIVE.value,
+            ApiKeyField.EXPIRES_AT.value: data.get(ApiKeyField.EXPIRES_AT.value),
+        }
+        created = _public_api_key(api_keys.create(record))
+        created['api_key'] = raw_key  # shown once at creation; only its hash is stored
+        return jsonify(created), 201
+    except Exception as e:
+        app.logger.error(f"Error in create_api_key: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+@app.route(f"{constants.ROUTE_API_KEY}", methods=['GET'])
+@basic_auth.required
+def list_api_keys():
+    try:
+        filters = parse_filter_parameters(request.args)
+        records = [_public_api_key(r) for r in api_keys.get(filters=filters)]
+        if records:
+            return jsonify(filter_response_fields(
+                data=records,
+                fields_param=request.args.get('fields'),
+                required_fields={ApiKeyField.KEY.value, ApiKeyField.USER_KEY.value, ApiKeyField.STATUS.value})), 200
+        return jsonify({}), 204
+    except Exception as e:
+        app.logger.error(f"Error in list_api_keys: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+@app.route(f"{constants.ROUTE_API_KEY}/<key>", methods=['PUT'])
+@basic_auth.required
+def update_api_key(key):
+    try:
+        data = request.json or {}
+        found = api_keys.get(filters=[[ApiKeyField.KEY.value, '=', key]])
+        if not found:
+            return jsonify({"error": "API key not found"}), 404
+        record = found[0]
+        for field in (ApiKeyField.USER_KEY, ApiKeyField.SCOPE, ApiKeyField.STATUS, ApiKeyField.EXPIRES_AT):
+            if field.value in data:
+                record[field.value] = data[field.value]
+        return jsonify(_public_api_key(api_keys.update(record))), 200
+    except Exception as e:
+        app.logger.error(f"Error in update_api_key: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+@app.route(f"{constants.ROUTE_API_KEY}/<key>", methods=['DELETE'])
+@basic_auth.required
+def delete_api_key(key):
+    try:
+        api_keys.delete(key)
+        return jsonify({"message": f"API key with key: {key} deleted successfully"}), 200
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        app.logger.error(f"Error in delete_api_key: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+# --- External-facing API (customer-specific API key) ---
+@app.route(f"{constants.ROUTE_EXTERNAL_EVENT}", methods=['POST'])
+def create_external_event():
+    try:
+        raw_key = request.headers.get('X-API-Key')
+        if not raw_key:
+            authorization = request.headers.get('Authorization', '')
+            if authorization.lower().startswith('bearer '):
+                raw_key = authorization[7:].strip()
+        record = api_keys.validate_api_key(raw_key) if raw_key else None
+        if not record:
+            return jsonify({"error": "Invalid API key"}), 401
+        if not ApiKeys.has_scope(record, ApiKeyScope.CREATE_EVENT.value):
+            return jsonify({"error": "API key is not allowed to create events"}), 403
+
+        event = request.json or {}
+        event[EventField.TYPE.value] = EventType.VIDEO_DOWNLOAD.value
+        event[EventField.USER_KEY.value] = record[ApiKeyField.USER_KEY.value]
+        event = _apply_video_download_config_postprocess(event, record[ApiKeyField.USER_KEY.value])
+        created = events.create(event)
+        return jsonify(created), 200
+    except (ValueError, KeyError) as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        app.logger.error(f"Error in create_external_event: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
 @app.route(f"{constants.ROUTE_EVENT}/{constants.ROUTE_EVENT_NEXT}", methods=['GET'])
 @basic_auth.required
 def get_event_next():

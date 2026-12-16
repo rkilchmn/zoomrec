@@ -20,5 +20,5 @@ temporalio
 whisper-ctranslate2-remote-api
 # automation secure evaluation
 simpleeval
-
-
+# video download events
+yt-dlp

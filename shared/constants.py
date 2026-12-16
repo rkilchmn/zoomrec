@@ -20,7 +20,8 @@ LOG_DIR = 'data/logs' # logs (client/server)
 SFTP_DATA_MOUNT_PATH = 'data/sftp-data' # mounted sftp data that can be accessed by zoomrec
 
 # imap bot config
-EMAIL_CONFIG_FILE = 'config/email_types.yaml' # email types (server only)
+EMAIL_CONFIG_FILE = 'config/email_types.yaml'
+VIDEO_DOWNLOAD_CONFIG_FILE = 'config/video_download.yaml' # email types (server only)
 
 # automation config (client only)
 AUTOMATION_DIR = 'automation' # automation (client only)
@@ -94,6 +95,8 @@ ROUTE_FIRMWARE = "/firmware"
 ROUTE_LOG = "/log"
 ROUTE_CONFIG = "/config"
 ROUTE_ACCESS = "/access"
+ROUTE_API_KEY = "/api-key"
+ROUTE_EXTERNAL_EVENT = "/external/event"
 ROUTE_FILE = "/file"
 ROUTE_LIST = "/list"
 

@@ -1,6 +1,7 @@
 # temporalio for postprocessing workflow
 from temporalio import activity, workflow
 from temporalio.client import Client
+from temporalio.common import RetryPolicy
 from temporalio.worker import Worker
 # type: ignore  # Pylance may not recognize these imports, but they are valid in temporalio
 # from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -9,6 +10,8 @@ from datetime import datetime, timedelta
 import subprocess
 import logging
 import os
+import sys
+from urllib.parse import urlparse
 from typing import Optional
 import secrets
 
@@ -244,6 +247,214 @@ async def executePostprocessStep(input: executePostprocessStepInput):
         logging.error(f"{get_context_prefix()} Postprocessing step '{input.step}' failed to start.")
         raise RuntimeError(f"Postprocessing step '{input.step}' failed to start.")
 
+# Prefer mp4 video+audio (YouTube m4a audio, Vimeo HLS mp4 audio), then any
+# combined mp4, then generic best video+audio. The ba[ext=mp4] leg matters:
+# Vimeo adaptive audio formats are ext=mp4, so ba[ext=m4a] alone matches nothing.
+YTDLP_FORMAT_SELECTOR = "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/bv*+ba/b"
+
+def _effective_referer(url, referrer, page_url):
+    """Referer to send yt-dlp: the embedding page URL.
+
+    Embed-only videos (e.g. Vimeo privacy 'embed only') are rejected by the
+    platform unless the Referer domain is the whitelisted embedding page.
+    Falls back referrer -> page_url, skipping self-referrers (same host as
+    the target URL) and invalid values.
+    """
+    try:
+        target_host = urlparse(url).hostname
+    except Exception:
+        target_host = None
+    for candidate in (referrer, page_url):
+        if not candidate or candidate == "unknown":
+            continue
+        try:
+            parsed = urlparse(candidate)
+        except Exception:
+            continue
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            continue
+        if target_host and parsed.hostname == target_host:
+            continue  # self-referrer cannot satisfy embed privacy checks
+        return candidate
+    return None
+
+def build_ytdlp_command(url, referrer, filename, page_url=None):
+    """yt-dlp argv (list form, no shell) downloading to an mp4 file at filename."""
+    command = [sys.executable, "-m", "yt_dlp", "--no-playlist",
+               "-f", YTDLP_FORMAT_SELECTOR,
+               "--merge-output-format", "mp4", "-o", filename]
+    effective_referer = _effective_referer(url, referrer, page_url)
+    if effective_referer:
+        command += ["--referer", effective_referer]
+    command.append(url)
+    return command
+
+def download_video_file(url, referrer, filename, page_url=None):
+    """Download url to filename (mp4) with yt-dlp. Returns True on verified success."""
+    command = build_ytdlp_command(url, referrer, filename, page_url=page_url)
+    logging.info(f"{get_context_prefix()} Downloading video with command: {' '.join(command)}")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except Exception as e:
+        logging.error(f"{get_context_prefix()} Failed to start yt-dlp: {e}")
+        return False
+    if result.returncode != 0:
+        logging.error(f"{get_context_prefix()} yt-dlp failed (exit {result.returncode}):\n{result.stderr[-4000:]}")
+        return False
+    if not os.path.exists(filename) or os.path.getsize(filename) == 0:
+        logging.error(f"{get_context_prefix()} yt-dlp reported success but file is missing/empty: {filename}")
+        return False
+    logging.info(f"{get_context_prefix()} Downloaded video to {filename}")
+    return True
+
+@dataclass
+class YtDownloadInput:
+    url: str
+    referrer: str
+    filename: str
+    recording_basename: str
+    event: dict
+    client_id: str
+    page_url: str = ""
+
+@activity.defn
+async def ytDownload(input: YtDownloadInput):
+    """Download the video of a VIDEO_DOWNLOAD event to its mp4 file (retried by Temporal)."""
+    logging.info(f"{get_context_prefix()} Starting yt-dlp download of '{input.url}' to '{input.filename}' (referrer: {input.referrer}, page_url: {input.page_url})")
+    if not download_video_file(input.url, input.referrer, input.filename, page_url=input.page_url):
+        raise RuntimeError(f"yt-dlp download failed for '{input.url}' (referrer: {input.referrer}, page_url: {input.page_url})")
+    logging.info(f"{get_context_prefix()} yt-dlp download completed: '{input.filename}'")
+
+@dataclass
+class NotifyUserInput:
+    event: dict
+    message: str
+    subject: str
+
+@activity.defn
+async def notifyUser(input: NotifyUserInput):
+    """Notify the event owner; failures are logged, never raised (must not mask the original error)."""
+    user_key = input.event.get(EventField.USER_KEY.value)
+    if not user_key:
+        return
+    try:
+        with UserAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as user_api:
+            user_api.notify(user_key=user_key, message=input.message, subject=input.subject)
+    except Exception as e:
+        logging.error(f"{get_context_prefix()} Error sending notification: {e}")
+
+async def _execute_postprocess_steps(skipped_tasks, event, recording_basename, postprocess_sorted, filename_postprocess):
+    """Execute the configured postprocessing steps (shared by recording and video-download workflows)."""
+    postprocessing_start = Events.now(event)
+    logging.info(f"{get_context_prefix()} Started postprocessing for '{recording_basename}' at {postprocessing_start.strftime(DATETIME_FORMAT)}")
+
+    # build postprocessing command
+    for step in postprocess_sorted:
+        command = None
+        for key, value in step.items():
+            match key:
+                case EventInstructionPostprocess.TRANSCRIBE.value:
+                    if isinstance(value, dict):
+                        task = value.get(INSTRUCTION_TRANSCRIBE_TASK, "transcribe")
+                        source_language = value.get(INSTRUCTION_TRANSCRIBE_SOURCE_LANGUAGE)
+                    else:
+                        task = "transcribe"
+                        source_language = None
+
+                    if source_language:
+                        task_parma = f"{task}={source_language}"
+                    else:
+                        task_parma = task
+
+                    command = f"{SCRIPT_DIR}/transcribe_video.sh {task_parma} {filename_postprocess}"
+                                          
+                case EventInstructionPostprocess.UPLOAD.value:
+                    if SSH_SERVER_URL:
+                        user_login = await workflow.execute_activity(
+                            getUserLogin,
+                            getUserLoginInput(
+                                user_key=event[EventField.USER_KEY.value]
+                            ),
+                            summary=f"Get User login for User with key: '{event[EventField.USER_KEY.value]}'",
+                            start_to_close_timeout=timedelta(minutes=10)
+                        )
+                        file_filter = value.get(INSTRUCTION_UPLOAD_KEY_FILE_FILTER, "")
+                        command = (
+                            f"{SCRIPT_DIR}/sftp_upload.sh '{REC_PATH}/{recording_basename}' "
+                            f"'{SFTP_ADMIN_USERNAME}@{SSH_SERVER_URL}' "
+                            f"'{BASE_PATH}/{SFTP_ADMIN_USER_IDENTITY_FILE}' "
+                            f"'{user_login}/{SFTP_RECORDINGS_DIR}' {value[INSTRUCTION_UPLOAD_KEY_DELETE] if INSTRUCTION_UPLOAD_KEY_DELETE in value else 'true'} "
+                            f"'{file_filter}'"
+                        )
+                    else:
+                        logging.error(f"{get_context_prefix()} SFTP transfer to server cannot be initiated: SSH_SERVER_URL not specified.")
+                case EventInstructionPostprocess.CUSTOM.value:
+                    # Handle both single task (dict) and multiple tasks (list)
+                    tasks = value if isinstance(value, list) else [value]
+                    commands = []
+                    
+                    for task in tasks:
+                        if not isinstance(task, dict) or 'task' not in task:
+                            logging.error(f"{get_context_prefix()} Invalid custom task format: {task}")
+                            continue
+                        
+                        # Build command for this task
+                        script_name = task['task']
+                        script_path = f"{SCRIPT_DIR}/{script_name}"
+                        
+                        # causes error: Cannot access os.path.isfile from inside a workflow
+                        # # Check if script exists and is executable
+                        # if not os.path.isfile(script_path) or not os.access(script_path, os.X_OK):
+                        #     logging.error(f"Script not found or not executable: {script_path}")
+                        #     continue
+                        
+                        # Build the command with the script and its arguments
+                        cmd = f"{script_path} {filename_postprocess}"
+                        for param, param_value in task.items():
+                            if param != 'task':  # Skip task as it's used as script name
+                                cmd += f" --{param} '{param_value}'"  # Quote the parameter value
+                        commands.append(cmd)
+                    
+                    # Join commands with && to run them sequentially
+                    command = " && ".join(commands) if commands else ""
+
+                case EventInstructionPostprocess.ACCESS.value:
+                    # Handle HTTP server access configuration
+                    access_configs = step.get(EventInstructionPostprocess.ACCESS.value, [])
+                    for access_config in access_configs:
+                        if INSTRUCTION_ACCESS_HTTP_SERVER in access_config:
+                            await workflow.execute_activity(
+                                provideAccess,
+                                ProvideAccessInput(
+                                    event=event,
+                                    access_config=access_config[INSTRUCTION_ACCESS_HTTP_SERVER],
+                                    resource=recording_basename,
+                                    user_key=event[EventField.USER_KEY.value]
+                                ),
+                                summary=f"Create HTTP access for resource: '{recording_basename}'",
+                                start_to_close_timeout=timedelta(minutes=5)
+                            )
+                case _:
+                    logging.error(f"{get_context_prefix()} Unknown postprocessing step: '{key}'")
+                    continue
+        if command:
+            # Check if this step should be skipped
+            if key in skipped_tasks:
+                logging.info(f"{get_context_prefix()} Skipping execution of postprocessing step '{key}' as requested")
+                continue
+                
+            await workflow.execute_activity(
+                executePostprocessStep,
+                executePostprocessStepInput(
+                    event=event,
+                    step=key,
+                    command=command,
+                    filename_postprocess=filename_postprocess,
+                ),
+                summary=f"Execute postprocessing step '{key}' for '{recording_basename}'",
+                start_to_close_timeout=timedelta(hours=4)
+            )
+
 @dataclass
 class PostprocessWorkflowInput:
     recording_basename: str
@@ -325,10 +536,6 @@ class PostprocessWorkflow:
             start_to_close_timeout=timedelta(minutes=10)
         )
 
-        # start postprocessing
-        postprocessing_start = Events.now(input.event)
-        logging.info(f"{get_context_prefix()} Started postprocessing for '{input.recording_basename}' at {postprocessing_start.strftime(DATETIME_FORMAT)}")
-
         # concatenate video
         filename_postprocess = await workflow.execute_activity(
             consolidateRecording,
@@ -344,111 +551,7 @@ class PostprocessWorkflow:
             raise RuntimeError(f"Failed to consolidate recording for '{input.recording_basename}'. Aborting postprocessing.")
 
         # build postprocessing command
-        for step in input.postprocess_sorted:
-            command = None
-            for key, value in step.items():
-                match key:
-                    case EventInstructionPostprocess.TRANSCRIBE.value:
-                        if isinstance(value, dict):
-                            task = value.get(INSTRUCTION_TRANSCRIBE_TASK, "transcribe")
-                            source_language = value.get(INSTRUCTION_TRANSCRIBE_SOURCE_LANGUAGE)
-                        else:
-                            task = "transcribe"
-                            source_language = None
-
-                        if source_language:
-                            task_parma = f"{task}={source_language}"
-                        else:
-                            task_parma = task
-
-                        command = f"{SCRIPT_DIR}/transcribe_video.sh {task_parma} {filename_postprocess}"
-                                              
-                    case EventInstructionPostprocess.UPLOAD.value:
-                        if SSH_SERVER_URL:
-                            user_login = await workflow.execute_activity(
-                                getUserLogin,
-                                getUserLoginInput(
-                                    user_key=input.event[EventField.USER_KEY.value]
-                                ),
-                                summary=f"Get User login for User with key: '{input.event[EventField.USER_KEY.value]}'",
-                                start_to_close_timeout=timedelta(minutes=10)
-                            )
-                            file_filter = value.get(INSTRUCTION_UPLOAD_KEY_FILE_FILTER, "")
-                            command = (
-                                f"{SCRIPT_DIR}/sftp_upload.sh '{REC_PATH}/{input.recording_basename}' "
-                                f"'{SFTP_ADMIN_USERNAME}@{SSH_SERVER_URL}' "
-                                f"'{BASE_PATH}/{SFTP_ADMIN_USER_IDENTITY_FILE}' "
-                                f"'{user_login}/{SFTP_RECORDINGS_DIR}' {value[INSTRUCTION_UPLOAD_KEY_DELETE] if INSTRUCTION_UPLOAD_KEY_DELETE in value else 'true'} "
-                                f"'{file_filter}'"
-                            )
-                        else:
-                            logging.error(f"{get_context_prefix()} SFTP transfer to server cannot be initiated: SSH_SERVER_URL not specified.")
-                    case EventInstructionPostprocess.CUSTOM.value:
-                        # Handle both single task (dict) and multiple tasks (list)
-                        tasks = value if isinstance(value, list) else [value]
-                        commands = []
-                        
-                        for task in tasks:
-                            if not isinstance(task, dict) or 'task' not in task:
-                                logging.error(f"{get_context_prefix()} Invalid custom task format: {task}")
-                                continue
-                            
-                            # Build command for this task
-                            script_name = task['task']
-                            script_path = f"{SCRIPT_DIR}/{script_name}"
-                            
-                            # causes error: Cannot access os.path.isfile from inside a workflow
-                            # # Check if script exists and is executable
-                            # if not os.path.isfile(script_path) or not os.access(script_path, os.X_OK):
-                            #     logging.error(f"Script not found or not executable: {script_path}")
-                            #     continue
-                            
-                            # Build the command with the script and its arguments
-                            cmd = f"{script_path} {filename_postprocess}"
-                            for param, param_value in task.items():
-                                if param != 'task':  # Skip task as it's used as script name
-                                    cmd += f" --{param} '{param_value}'"  # Quote the parameter value
-                            commands.append(cmd)
-                        
-                        # Join commands with && to run them sequentially
-                        command = " && ".join(commands) if commands else ""
-
-                    case EventInstructionPostprocess.ACCESS.value:
-                        # Handle HTTP server access configuration
-                        access_configs = step.get(EventInstructionPostprocess.ACCESS.value, [])
-                        for access_config in access_configs:
-                            if INSTRUCTION_ACCESS_HTTP_SERVER in access_config:
-                                await workflow.execute_activity(
-                                    provideAccess,
-                                    ProvideAccessInput(
-                                        event=input.event,
-                                        access_config=access_config[INSTRUCTION_ACCESS_HTTP_SERVER],
-                                        resource=input.recording_basename,
-                                        user_key=input.event[EventField.USER_KEY.value]
-                                    ),
-                                    summary=f"Create HTTP access for resource: '{input.recording_basename}'",
-                                    start_to_close_timeout=timedelta(minutes=5)
-                                )
-                    case _:
-                        logging.error(f"{get_context_prefix()} Unknown postprocessing step: '{key}'")
-                        continue
-            if command:
-                # Check if this step should be skipped
-                if self.should_skip_step(key):
-                    logging.info(f"{get_context_prefix()} Skipping execution of postprocessing step '{key}' as requested")
-                    continue
-                    
-                await workflow.execute_activity(
-                    executePostprocessStep,
-                    executePostprocessStepInput(
-                        event=input.event,
-                        step=key,
-                        command=command,
-                        filename_postprocess=filename_postprocess,
-                    ),
-                    summary=f"Execute postprocessing step '{key}' for '{input.recording_basename}'",
-                    start_to_close_timeout=timedelta(hours=4)
-                )
+        await _execute_postprocess_steps(self.skipped_tasks, input.event, input.recording_basename, input.postprocess_sorted, filename_postprocess)
 
         # set status to ENDED
         update_status_input = UpdateStatusInput(
@@ -460,6 +563,112 @@ class PostprocessWorkflow:
             updateStatus,
             update_status_input,
             summary=f"Update Status to '{EventStatus.get_description(update_status_input.new_status)}'",
+            start_to_close_timeout=timedelta(minutes=10)
+        )
+
+@dataclass
+class VideoDownloadWorkflowInput:
+    url: str
+    referrer: str
+    filename: str
+    recording_basename: str
+    event: dict
+    client_id: str
+    postprocess_sorted: list
+    page_url: str = ""
+
+@workflow.defn
+class VideoDownloadWorkflow:
+    """Download a VIDEO_DOWNLOAD event with yt-dlp, then run the shared postprocessing steps.
+
+    Distinct workflow type from PostprocessWorkflow (Zoom recordings): no
+    wait-for-meeting-end and no consolidation - the yt-download activity
+    produces the final mp4 directly. Step execution is shared.
+    """
+
+    def __init__(self):
+        self.skipped_tasks = set()
+
+    @workflow.signal(name="skipSteps")
+    def skip_steps_signal(self, task_names) -> None:
+        if isinstance(task_names, str):
+            task_names = [task_names]
+        self.skipped_tasks.update(task_names)
+        logging.info(f"{get_context_prefix()} Added tasks to skip: {', '.join(task_names)}")
+
+    def should_skip_step(self, step_name: str) -> bool:
+        return step_name in self.skipped_tasks
+
+    @workflow.run
+    async def run(self, input: VideoDownloadWorkflowInput):
+        workflow.upsert_search_attributes({"Event_Key": [input.event[EventField.KEY.value]]})
+        workflow.upsert_search_attributes({"Event_Title": [input.event[EventField.TITLE.value]]})
+        dtstart = datetime.strptime(input.event[EventField.DTSTART.value], DATETIME_FORMAT)
+        dtstart = Events.replaceTimezone(dtstart, input.event[EventField.TIMEZONE.value])
+        workflow.upsert_search_attributes({"Event_Start": [dtstart.isoformat()]})
+        workflow.upsert_search_attributes({"Event_Start_Instance": [input.event['dtstart_instance']]})
+        workflow.upsert_search_attributes({"Event_Filename": [input.recording_basename]})
+
+        # set status to POSTPROCESS
+        await workflow.execute_activity(
+            updateStatus,
+            UpdateStatusInput(
+                event=input.event,
+                client_id=input.client_id,
+                new_status=EventStatus.POSTPROCESS.value
+            ),
+            summary=f"Update Status to '{EventStatus.get_description(EventStatus.POSTPROCESS.value)}'",
+            start_to_close_timeout=timedelta(minutes=10)
+        )
+
+        # download the video with yt-dlp (retried by Temporal)
+        try:
+            await workflow.execute_activity(
+                ytDownload,
+                YtDownloadInput(
+                    url=input.url,
+                    referrer=input.referrer,
+                    filename=input.filename,
+                    recording_basename=input.recording_basename,
+                    event=input.event,
+                    client_id=input.client_id,
+                    page_url=input.page_url
+                ),
+                summary=f"yt-dlp download of '{input.url}'",
+                start_to_close_timeout=timedelta(hours=12),
+                retry_policy=RetryPolicy(
+                    maximum_attempts=5,
+                    initial_interval=timedelta(seconds=30),
+                    backoff_coefficient=2.0,
+                    maximum_interval=timedelta(minutes=10),
+                )
+            )
+        except Exception as e:
+            logging.error(f"{get_context_prefix()} Video download failed for '{input.recording_basename}': {e}")
+            await workflow.execute_activity(
+                notifyUser,
+                NotifyUserInput(
+                    event=input.event,
+                    message=f"⚠️ Failed to download video for event: {Events.nameStr(input.event)}",
+                    subject="⚠️ Video Download Failed"
+                ),
+                summary=f"Notify user about failed video download of '{input.recording_basename}'",
+                start_to_close_timeout=timedelta(minutes=10)
+            )
+            raise
+
+        # run the shared postprocessing steps on the downloaded file
+        await _execute_postprocess_steps(self.skipped_tasks, input.event, input.recording_basename, input.postprocess_sorted, input.filename)
+
+        # set status to ENDED
+        await workflow.execute_activity(
+            updateStatus,
+            UpdateStatusInput(
+                event=input.event,
+                client_id=input.client_id,
+                new_status=EventStatus.ENDED.value
+            ),
+            summary=f"Update Status to '{EventStatus.get_description(EventStatus.ENDED.value)}'",
             start_to_close_timeout=timedelta(minutes=10)
         )
 
@@ -493,6 +702,72 @@ async def get_temporal_client():
 
     return _temporal_client
 
+
+def _prepare_postprocess(postprocess):
+    """Normalize postprocess steps: extract http-server-access to a standalone
+    ACCESS step and sort into execution order. Mutates upload dicts in place
+    (same behavior as the original schedulePostprocess preprocessing)."""
+    postprocess = list(postprocess) if isinstance(postprocess, list) else []
+    for step in postprocess:
+        if isinstance(step, dict) and EventInstructionPostprocess.UPLOAD.value in step:
+            upload_config = step[EventInstructionPostprocess.UPLOAD.value]
+            if isinstance(upload_config, dict) and INSTRUCTION_ACCESS_HTTP_SERVER in upload_config:
+                access_config = upload_config[INSTRUCTION_ACCESS_HTTP_SERVER]
+                del upload_config[INSTRUCTION_ACCESS_HTTP_SERVER]
+                postprocess.append({
+                    EventInstructionPostprocess.ACCESS.value: [
+                        {INSTRUCTION_ACCESS_HTTP_SERVER: access_config}
+                    ]
+                })
+                break  # Only process first upload with http-server-access
+    return sorted(postprocess, key=postprocess_order)
+
+def generate_video_download_workflow_id(event_key: str) -> str:
+    """Deterministic workflow ID per event: rescheduling after a client restart
+    reuses/returns the running workflow instead of duplicating the download."""
+    return f"zoomrec-video-download-{event_key}"
+
+async def scheduleVideoDownload(url, referrer, filename, recording_basename, event, client_id, postprocess, page_url=""):
+    """Start the VideoDownloadWorkflow for a VIDEO_DOWNLOAD event.
+
+    Returns the workflow handle, or None if the Temporal client is unavailable.
+    An already-running workflow for this event is returned as-is.
+    """
+    client = await get_temporal_client()
+    if client is None:
+        logging.error("Cannot schedule video download: Temporal client is None (connection failed)")
+        return None
+
+    workflow_id = generate_video_download_workflow_id(event.get(EventField.KEY.value, recording_basename))
+
+    try:
+        existing_handle = client.get_workflow_handle(workflow_id)
+        workflow_description = await existing_handle.describe()
+        status_name = getattr(workflow_description.status, "name", str(workflow_description.status))
+        if status_name == "RUNNING":
+            logging.info(f"Video download workflow '{workflow_id}' already running")
+            return existing_handle
+        logging.info(f"Video download workflow '{workflow_id}' exists with closed status {status_name}; starting new run")
+    except Exception:
+        pass
+
+    handle = await client.start_workflow(
+        VideoDownloadWorkflow.run,
+        VideoDownloadWorkflowInput(
+            url=url,
+            referrer=referrer,
+            filename=filename,
+            recording_basename=recording_basename,
+            event=event,
+            client_id=client_id,
+            postprocess_sorted=_prepare_postprocess(postprocess),
+            page_url=page_url or ""
+        ),
+        id=workflow_id,
+        task_queue="postprocess-task-queue",
+    )
+    logging.info(f"Scheduled video download with workflow id: '{workflow_id}' and handle: '{handle.id}'")
+    return handle
 
 async def schedulePostprocess(postprocess, recording_basename, event, client_id, wait_time_minutes):
     """Schedule a postprocessing workflow for a recording.
@@ -531,26 +806,8 @@ async def schedulePostprocess(postprocess, recording_basename, event, client_id,
         pass
 
     if isinstance(postprocess, list) and len(postprocess) > 0:
-    
-        # Preprocess: move http-server-access from upload subnode to standalone ACCESS task
-        for step in postprocess:
-            if isinstance(step, dict) and EventInstructionPostprocess.UPLOAD.value in step:
-                upload_config = step[EventInstructionPostprocess.UPLOAD.value]
-                if isinstance(upload_config, dict) and INSTRUCTION_ACCESS_HTTP_SERVER in upload_config:
-                    # Extract http-server-access config
-                    access_config = upload_config[INSTRUCTION_ACCESS_HTTP_SERVER]
-                    # Remove from upload
-                    del upload_config[INSTRUCTION_ACCESS_HTTP_SERVER]
-                    # Add as standalone ACCESS task
-                    postprocess.append({
-                        EventInstructionPostprocess.ACCESS.value: [
-                            {INSTRUCTION_ACCESS_HTTP_SERVER: access_config}
-                        ]
-                    })
-                    break  # Only process first upload with http-server-access
-    
-        # sequence postprocessing instruction
-        postprocess_sorted = sorted(postprocess, key=postprocess_order)
+
+        postprocess_sorted = _prepare_postprocess(postprocess)
         
         # Start the workflow
         handle = await client.start_workflow(
@@ -624,13 +881,15 @@ async def main():
     worker = Worker(
         client,
         task_queue="postprocess-task-queue",
-        workflows=[PostprocessWorkflow],
+        workflows=[PostprocessWorkflow, VideoDownloadWorkflow],
         activities=[
             updateStatus,
             consolidateRecording,
             getUserLogin,
             executePostprocessStep,
-            provideAccess
+            provideAccess,
+            ytDownload,
+            notifyUser
         ]
     )
     

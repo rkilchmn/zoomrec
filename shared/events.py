@@ -23,12 +23,14 @@ INTERNAL_DELIMITER = ',' # don't use : as it is reserved in yaml files
 class EventType(Enum):
     ZOOM = 1
     SYSTEM = 2 # used for example to start client in case of manitenance etc
+    VIDEO_DOWNLOAD = 3 # download a video with yt-dlp (e.g. created from the browser extension)
 
     @classmethod
     def get_description(cls, type):
         return {
             cls.ZOOM.value: "zoom",
-            cls.SYSTEM.value: "system"
+            cls.SYSTEM.value: "system",
+            cls.VIDEO_DOWNLOAD.value: "video_download"
         }.get(type, "Unknown Type")
 
 class EventInstructionAttribute(Enum):
@@ -76,6 +78,7 @@ class EventField(Enum):
 class EventInstructionProcess(Enum):
     RECORD = "record"
     JOIN = "join"
+    VIDEO_DOWNLOAD = "video_download"
 class EventInstructionPostprocess(Enum):
     TRANSCRIBE = "transcribe"
     UPLOAD = "upload"
@@ -85,6 +88,13 @@ class EventInstructionPostprocess(Enum):
 # instructions for process
 INSTRUCTION_JOIN_DISPLAY_NAME = "display-name"
 INSTRUCTION_JOIN_AUDIO = "join-audio"
+
+# instructions for video_download process
+INSTRUCTION_VIDEO_DOWNLOAD_PLATFORM = "platform"
+INSTRUCTION_VIDEO_DOWNLOAD_VIDEO_ID = "video-id"
+INSTRUCTION_VIDEO_DOWNLOAD_EMBED_URL = "embed-url"
+INSTRUCTION_VIDEO_DOWNLOAD_REFERRER = "referrer"
+INSTRUCTION_VIDEO_DOWNLOAD_PAGE_URL = "page-url"
 
 # Constants for postprocess instruction keys
 
