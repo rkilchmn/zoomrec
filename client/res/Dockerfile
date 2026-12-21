@@ -317,6 +317,7 @@ COPY client/res/automation ${HOME}/automation/
 ADD client/res/test_vaapi.sh ${HOME}/
 ADD client/res/test_vaapi_x265.sh ${HOME}/
 ADD client/res/test_vaapi_AV1.sh ${HOME}/
+ADD client/res/test_transcription.sh ${HOME}/
 
 # required by pyautogui 
 ADD client/res/.Xauthority ${HOME}/
