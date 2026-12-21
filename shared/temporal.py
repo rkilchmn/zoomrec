@@ -16,7 +16,8 @@ async def get_temporal_client(temporal_server: str):
     @retry(
         stop=stop_after_attempt(5),
         wait=wait_exponential(multiplier=1, min=2, max=30),
-        retry=retry_if_exception_type(RuntimeError)
+        retry=retry_if_exception_type(RuntimeError),
+        reraise=True,
     )
     async def _connect_with_retry():
         return await Client.connect(temporal_server)
@@ -25,7 +26,7 @@ async def get_temporal_client(temporal_server: str):
         client = await _connect_with_retry()
         return client
     except RuntimeError as e:
-        if "Connection refused" in str(e):
+        if "connection refused" in str(e).lower():
             return None
         else:
             raise
