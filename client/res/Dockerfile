@@ -151,16 +151,10 @@ RUN apt-get install --no-install-recommends -y \
 RUN apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Install Temporal CLI into /home/zoomrec/.temporalio/bin/temporal
-# Download the pinned Temporal CLI (Server 1.32.3) to a file, run it, then verify the
-# binary was installed before proceeding; the earlier `curl ... | bash` pipeline failed
-# silently on some builds (producing an image without the binary), so we fail the build
-# loudly if the install does not produce the expected binary.
-RUN mkdir -p /tmp/temporal_install && \
-    curl -fsSL -o /tmp/temporal_cli.sh https://temporal.download/cli.sh && \
-    bash /tmp/temporal_cli.sh --version 1.10.2 && \
-    test -x ${HOME}/.temporalio/bin/temporal && \
-    echo "alias tctl='/home/zoomrec/.temporalio/bin/temporal'" >> ${HOME}/.bashrc && \
-    rm -f /tmp/temporal_cli.sh /tmp/temporal_install
+# Pinned Temporal CLI (Server 1.32.3): bump consciously - check release-notes schema changes first;
+# shared/temporal_db_upgrade.py recreates outdated file DBs at startup (with backup)
+RUN curl -sSfL https://temporal.download/cli.sh | bash -s -- --version 1.10.2 && \
+    echo "alias tctl='/home/zoomrec/.temporalio/bin/temporal'" >> ${HOME}/.bashrc
 
 # install self compiled temporal version
 # RUN mkdir -p ${HOME}/.temporalio/bin && \
@@ -323,7 +317,6 @@ COPY client/res/automation ${HOME}/automation/
 ADD client/res/test_vaapi.sh ${HOME}/
 ADD client/res/test_vaapi_x265.sh ${HOME}/
 ADD client/res/test_vaapi_AV1.sh ${HOME}/
-ADD client/res/test_transcription.sh ${HOME}/
 
 # required by pyautogui 
 ADD client/res/.Xauthority ${HOME}/

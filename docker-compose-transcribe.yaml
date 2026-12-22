@@ -9,7 +9,6 @@ services:
       - "9876:9876"
     volumes:
       - ${ZOOMREC_HOME}/whisper-cache:/app/whisper-cache
-      - ${HOME}/config/transcription/config.yaml:/app/config.yaml
     networks:
       - zoomrec-net
 
