@@ -302,8 +302,19 @@ main {
   align-items: center;
 }
 
+.video-actions:has(> .quality-select) {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.video-actions:has(> .quality-select) > .btn-download {
+  margin-top: 8px;
+  margin-left: auto;
+  width: auto;
+}
+
 .quality-select {
-  flex: 1;
+  width: 100%;
   padding: 6px 8px;
   font-size: 12px;
   border: 1px solid var(--border);

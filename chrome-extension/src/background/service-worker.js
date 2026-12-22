@@ -141,6 +141,20 @@ function extractVideoIdFromNetworkUrl(url) {
 }
 
 /**
+ * Best-effort human-readable title from a URL: the last path segment
+ * (URL-decoded). Used for manifest (m3u8/mpd) entries, which carry no
+ * video-element title.
+ */
+function extractTitleFromUrl(url) {
+  try {
+    const u = new URL(url);
+    const last = u.pathname.split('/').filter(Boolean).pop() || '';
+    return decodeURIComponent(last);
+  } catch { }
+  return '';
+}
+
+/**
  * Decide whether a webRequest event carries the embedding page's Referer
  * for a known video platform. Only document loads (main/sub frame) count:
  * XHRs made by the player page itself carry the player as Referer.
@@ -210,7 +224,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         height: null,
         duration: null,
         poster: null,
-        title: '',
+        title: extractTitleFromUrl(details.url),
       });
     }
 
