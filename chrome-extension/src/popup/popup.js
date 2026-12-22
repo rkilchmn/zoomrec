@@ -72,12 +72,18 @@ async function loadVideos() {
   // are children of a master manifest — they clutter the UI.
   const SUB_RE = /\/(index|chunklist|media|segment|init|initSection)\d*\.(m3u8|m4i|m4s)(\?|#|$)/i;
 
+  // Skip direct download entries that are individual files rather than
+  // playable stream manifests (e.g. GUID-named MP4 segment files).
+  // These are typically CDN segment files whose URLs end with a UUID.
+  const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.mp4$/i;
+
   // Deduplicate direct videos by URL, merging fields from both sources:
   // the content script knows dimensions/poster/duration, network
   // interception knows Content-Length size and Content-Type codecs.
   const byUrl = new Map();
   for (const v of [...contentVideos, ...networkVideos]) {
     if (SUB_RE.test(v.url)) continue; // skip sub-resources
+    if (UUID_RE.test(v.url)) continue; // skip GUID-named direct downloads
     const kept = byUrl.get(v.url);
     if (!kept) {
       byUrl.set(v.url, v);
