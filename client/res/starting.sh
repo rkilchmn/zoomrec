@@ -1,12 +1,6 @@
 #!/bin/bash
 set -e
 
-cleanup () {
-    kill -s SIGTERM $!
-    exit 0
-}
-trap cleanup SIGINT SIGTERM
-
 VNC_IP=$(hostname -i)
 
 # Change vnc password
@@ -76,25 +70,6 @@ pactl load-module module-remap-source master=microphone.monitor source_name=micr
 
 # Set microphone Volume
 pactl set-source-volume 3 60%
-
-# Detect outdated Temporal SQLite schema (pre-1.31 DBs) and recreate with backup if needed
-python3 ${HOME}/shared/temporal_db_upgrade.py ${HOME}/data/temporaldb || echo "WARNING: temporal DB upgrade check failed; continuing startup" >&2
-
-# start temporal server with db backend --ui-ip 0.0.0.0 is to expose UI outside docker for debugging
-TEMPORAL_BIN=${HOME}/.temporalio/bin/temporal
-if [ -x "$TEMPORAL_BIN" ]; then
-  "$TEMPORAL_BIN" server start-dev \
-    --search-attribute Event_Key=Keyword \
-    --search-attribute Event_Title=Text \
-    --search-attribute Event_Start=Datetime \
-    --search-attribute Event_Start_Instance=Datetime \
-    --search-attribute Event_Filename=Text \
-    --ui-ip 0.0.0.0 \
-    --db-filename ${HOME}/data/temporaldb \
-    >> ${HOME}/data/logs/temporal-server_log.txt 2>&1 &
-else
-  echo "ERROR: temporal binary not found at $TEMPORAL_BIN - temporal server will not start" >> ${HOME}/data/logs/temporal-server_log.txt 2>&1
-fi
 
 echo -e "\nStart Zoomrec Client.."
 

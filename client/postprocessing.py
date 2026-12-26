@@ -1,7 +1,8 @@
 # temporalio for postprocessing workflow
 from temporalio import activity, workflow
 from temporalio.client import Client
-from temporalio.common import RetryPolicy
+from temporalio.common import RetryPolicy, SearchAttributeKey
+from temporalio.exceptions import ActivityError
 from temporalio.worker import Worker
 # type: ignore  # Pylance may not recognize these imports, but they are valid in temporalio
 # from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -31,6 +32,7 @@ with workflow.unsafe.imports_passed_through():
     from shared.access_api import AccessAPI, EXPIRE_AFTER_SECONDS
     from shared.access import AccessField, AccessType
     from shared.utilities import start_logging, start_debug
+    from shared.constants import TEMPORAL_CLIENT_NAMESPACE
     from shared.constants import DATETIME_FORMAT, VIDEO_EXTENSION, DEBUG_MODULE_POSTPROCESS, LOG_POSTPROCESS_FILENAME, SFTP_ADMIN_USERNAME, SFTP_ADMIN_USER_IDENTITY_FILE, SFTP_RECORDINGS_DIR, RECORDINGS_DIR, ROUTE_LIST
 
 
@@ -455,6 +457,40 @@ async def _execute_postprocess_steps(skipped_tasks, event, recording_basename, p
                 start_to_close_timeout=timedelta(hours=4)
             )
 
+EVENT_SEARCH_ATTRIBUTE = SearchAttributeKey.for_keyword_list("Event")
+USER_LOGIN_SEARCH_ATTRIBUTE = SearchAttributeKey.for_keyword("User_Login")
+
+
+def _upsert_event_search_attribute(event: dict) -> None:
+    key = event[EventField.KEY.value]
+    title = event[EventField.TITLE.value]
+    if workflow.patched("event-keyword-list"):
+        workflow.upsert_search_attributes([EVENT_SEARCH_ATTRIBUTE.value_set([key, title])])
+    else:
+        workflow.upsert_search_attributes({"Event_Key": [key]})
+        workflow.upsert_search_attributes({"Event_Title": [title]})
+
+
+async def _index_user_login(event: dict) -> None:
+    user_key = event.get(EventField.USER_KEY.value)
+    if not user_key or not workflow.patched("index-user-login"):
+        return
+
+    try:
+        user_login = await workflow.execute_activity(
+            getUserLogin,
+            getUserLoginInput(user_key=user_key),
+            schedule_to_close_timeout=timedelta(seconds=10),
+            retry_policy=RetryPolicy(maximum_attempts=2),
+        )
+    except ActivityError:
+        workflow.logger.warning("Could not look up the event owner's login")
+        return
+
+    if user_login:
+        workflow.upsert_search_attributes([USER_LOGIN_SEARCH_ATTRIBUTE.value_set(user_login)])
+
+
 @dataclass
 class PostprocessWorkflowInput:
     recording_basename: str
@@ -502,13 +538,13 @@ class PostprocessWorkflow:
 
     @workflow.run
     async def run(self, input: PostprocessWorkflowInput):
-        workflow.upsert_search_attributes({"Event_Key": [input.event[EventField.KEY.value]]})
-        workflow.upsert_search_attributes({"Event_Title": [input.event[EventField.TITLE.value]]})
+        _upsert_event_search_attribute(input.event)
         dtstart = datetime.strptime( input.event[EventField.DTSTART.value], DATETIME_FORMAT)
         dtstart = Events.replaceTimezone(dtstart, input.event[EventField.TIMEZONE.value])
         workflow.upsert_search_attributes({"Event_Start": [dtstart.isoformat()]})
         workflow.upsert_search_attributes({"Event_Start_Instance": [input.event['dtstart_instance']]})
         workflow.upsert_search_attributes({"Event_Filename": [input.recording_basename]})
+        await _index_user_login(input.event)
 
         # Wait for signal or timeout before starting postprocessing
         logging.info(f"{get_context_prefix()} Waiting for hostEndedMeeting signal or {input.wait_time_minutes} minute timeout")
@@ -601,13 +637,13 @@ class VideoDownloadWorkflow:
 
     @workflow.run
     async def run(self, input: VideoDownloadWorkflowInput):
-        workflow.upsert_search_attributes({"Event_Key": [input.event[EventField.KEY.value]]})
-        workflow.upsert_search_attributes({"Event_Title": [input.event[EventField.TITLE.value]]})
+        _upsert_event_search_attribute(input.event)
         dtstart = datetime.strptime(input.event[EventField.DTSTART.value], DATETIME_FORMAT)
         dtstart = Events.replaceTimezone(dtstart, input.event[EventField.TIMEZONE.value])
         workflow.upsert_search_attributes({"Event_Start": [dtstart.isoformat()]})
         workflow.upsert_search_attributes({"Event_Start_Instance": [input.event['dtstart_instance']]})
         workflow.upsert_search_attributes({"Event_Filename": [input.recording_basename]})
+        await _index_user_login(input.event)
 
         # set status to POSTPROCESS
         await workflow.execute_activity(
@@ -692,9 +728,11 @@ async def get_temporal_client():
     global _temporal_client
 
     if _temporal_client is None:
-        TEMPORAL_SERVER = os.getenv('TEMPORAL_SERVER', 'localhost:7233')
-        logging.info(f"Creating Temporal client connection to {TEMPORAL_SERVER}")
-        _temporal_client = await _get_temporal_client(TEMPORAL_SERVER)
+        TEMPORAL_SERVER = os.environ["TEMPORAL_SERVER"]
+        logging.info(f"Creating Temporal client connection to {TEMPORAL_SERVER} in {TEMPORAL_CLIENT_NAMESPACE}")
+        _temporal_client = await _get_temporal_client(
+            TEMPORAL_SERVER, namespace=TEMPORAL_CLIENT_NAMESPACE,
+        )
         if _temporal_client:
             logging.info("Temporal client connected")
         else:

@@ -18,7 +18,7 @@ with workflow.unsafe.imports_passed_through():
     from shared.users_api import UserAPI
     from shared.users import UserField
     from shared.utilities import start_logging, start_debug, notify_low_disk_space
-    from shared.constants import LOG_PERIODIC_MAINTENANCE, DEBUG_MODULE_PERIODIC_MAINTENANCE
+    from shared.constants import LOG_PERIODIC_MAINTENANCE, DEBUG_MODULE_PERIODIC_MAINTENANCE, TEMPORAL_SERVER_NAMESPACE
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -291,9 +291,11 @@ async def get_temporal_client():
     global _temporal_client
 
     if _temporal_client is None:
-        TEMPORAL_SERVER = os.getenv('TEMPORAL_SERVER', 'localhost:7233')
-        logging.info(f"Creating Temporal client connection to {TEMPORAL_SERVER}")
-        _temporal_client = await _get_temporal_client(TEMPORAL_SERVER)
+        TEMPORAL_SERVER = os.environ["TEMPORAL_SERVER"]
+        logging.info(f"Creating Temporal client connection to {TEMPORAL_SERVER} in {TEMPORAL_SERVER_NAMESPACE}")
+        _temporal_client = await _get_temporal_client(
+            TEMPORAL_SERVER, namespace=TEMPORAL_SERVER_NAMESPACE,
+        )
         if _temporal_client:
             logging.info("Temporal client connected")
         else:

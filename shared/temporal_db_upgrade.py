@@ -3,7 +3,8 @@
 
 Background: Temporal Server 1.31.0 (SQLite schema v1.11) added the
 ``current_chasm_executions`` table for CHASM, and later versions added
-generated search-attribute columns to ``executions_visibility``.
+generated search-attribute columns to ``executions_visibility``, including
+``TemporalPriorityKey`` and ``TemporalFairnessKey`` in Server 1.33.0.
 ``temporal server start-dev`` only initializes the schema on an empty
 database; against an older file-backed DB the new binary starts but
 schedule creation fails with "no such table: current_chasm_executions".
@@ -21,7 +22,7 @@ This script runs at container startup (before the Temporal server):
 
 Usage: temporal_db_upgrade.py <db-path> [<db-path> ...]
 Idempotent: safe to run on every container start. When bumping the
-pinned Temporal CLI version in the Dockerfiles, re-check the release
+pinned Temporal CLI version in Docker Compose, re-check the release
 notes' schema changes and extend EXPECTED_OBJECTS accordingly.
 """
 
@@ -30,12 +31,12 @@ import sqlite3
 import sys
 from datetime import datetime
 
-PINNED_TEMPORAL_VERSION = "1.32.3 (CLI 1.10.2)"
+PINNED_TEMPORAL_VERSION = "1.33.0 (CLI 1.11.0)"
 
 # Objects a DB created/upgraded for the pinned version must contain.
 EXPECTED_TABLES = {"current_chasm_executions"}
 # Generated columns on executions_visibility (present via table_xinfo).
-EXPECTED_GENERATED_COLUMNS = {"TemporalBool01"}
+EXPECTED_GENERATED_COLUMNS = {"TemporalBool01", "TemporalPriorityKey", "TemporalFairnessKey"}
 
 
 def log(msg):

@@ -2,6 +2,10 @@
 ZOOMREC_USER = 'zoomrec'
 DEFAULT_ZOOMREC_USER_GID = 1999 
 
+# Temporal namespaces
+TEMPORAL_CLIENT_NAMESPACE = 'zoomrec-client'
+TEMPORAL_SERVER_NAMESPACE = 'zoomrec-server'
+
 # date and time
 DATE_FORMAT = '%d/%m/%Y'
 TIME_FORMAT = '%H:%M'

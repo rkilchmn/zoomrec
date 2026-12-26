@@ -52,9 +52,16 @@ Planned version 2 features: (note: features completed have only undergone basic 
 4. Edit .env, .client.env and server.env to provide passwords and other required information like VAAPI drivers, imap bot config, telegram bot config etc.
 
 5. Use docker compose to build and run the containers (use the correct docker-compose files for your setup)
-````
-docker compose --env-file ~/.env -f docker-compose.yml -f docker-compose.vaapi_intel-wsl2.yaml -f docker-compose.debug.yaml up --build
-````
+```
+docker compose --env-file ~/.env -f docker-compose.yaml -f docker-compose.vaapi_intel-wsl2.yaml -f docker-compose.debug.yaml up --build
+```
+
+The base Compose file starts one Temporal service from `docker-compose.temporal.yaml`. Compose defaults `TEMPORAL_SERVER` to `temporal:7233`. A value in the Compose project environment overrides that default, and each app’s `.client.env` or `.server.env` takes precedence for that app. The client uses the `zoomrec-client` namespace and the server uses `zoomrec-server`. Each app checks its namespace and registers any missing search attributes when it first connects to Temporal. With the debug overlay, you can view both namespaces in the Temporal UI on port 8233 after both apps connect.
+
+If you previously ran separate Temporal containers, stop `zoomrec_temporal_client` and `zoomrec_temporal_server` before starting this stack. Rebuild both Zoomrec app images so they can provision their namespaces. The shared service opens `${ZOOMREC_HOME}/data/temporaldb` by default. On production deployments with the old server database, set `TEMPORAL_DB_FILENAME=temporaldb-server` in the project `.env`. Make sure the configured `ZOOMREC_USER_ID` and `ZOOMREC_USER_GID` can write to the selected database, its SQLite sidecar files, and the data directory. The startup check inspects only the selected database. If its schema is outdated, the check backs it up and Temporal starts with a fresh database.
+
+New postprocessing and video-download workflows index the event key and title together in the `Event` search attribute. Filter by either exact value with `Event = "value"`. Filter by the event owner’s login with `User_Login = "login"`. The workflow continues if the login lookup fails.
+
 6. On server map root sftp-data to /srv/sftp-data on /etc/fstab:
 ```
 /root/sftp-data  /home/zoomrec/data/sftp-data  none  bind  0  0

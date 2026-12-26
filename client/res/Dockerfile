@@ -150,23 +150,6 @@ RUN apt-get install --no-install-recommends -y \
 # Clean up APT when done.
 RUN apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Install Temporal CLI into /home/zoomrec/.temporalio/bin/temporal
-# Pinned Temporal CLI (Server 1.32.3): bump consciously - check release-notes schema changes first;
-# shared/temporal_db_upgrade.py recreates outdated file DBs at startup (with backup)
-RUN curl -sSfL https://temporal.download/cli.sh | bash -s -- --version 1.10.2 && \
-    echo "alias tctl='/home/zoomrec/.temporalio/bin/temporal'" >> ${HOME}/.bashrc
-
-# install self compiled temporal version
-# RUN mkdir -p ${HOME}/.temporalio/bin && \
-#     cd /tmp && \
-#     curl -sSfL https://kilchenmann.net/skulls/temporal-cli.tar.gz -o temporal.tar.gz && \
-#     tar -xzf temporal.tar.gz && \
-#     mv temporal ${HOME}/.temporalio/bin/ && \
-#     chmod 755 ${HOME}/.temporalio/bin/temporal && \
-#     chown -R zoomrec:zoomrec ${HOME}/.temporalio && \
-#     echo "alias tctl='/home/zoomrec/.temporalio/bin/temporal'" >> ${HOME}/.bashrc && \
-#     rm -f /tmp/temporal.tar.gz
-
 # Set the noninteractive environment variable to suppress prompts
 ENV DEBIAN_FRONTEND=noninteractive
 

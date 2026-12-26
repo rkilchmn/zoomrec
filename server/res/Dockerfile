@@ -23,12 +23,6 @@ RUN apt update && apt install -y \
     sudo \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Temporal CLI into /home/zoomrec/.temporalio/bin/temporal
-# Pinned Temporal CLI (Server 1.32.3): bump consciously - check release-notes schema changes first;
-# shared/temporal_db_upgrade.py recreates outdated file DBs at startup (with backup)
-RUN curl -sSfL https://temporal.download/cli.sh | bash -s -- --version 1.10.2 && \
-    echo "alias tctl='/home/zoomrec/.temporalio/bin/temporal'" >> ${HOME}/.bashrc
-
 # Set up Python virtual environment
 RUN mkdir -p ${PYTHON_VENV_PATH} && \
     python3 -m venv ${PYTHON_VENV_PATH}

@@ -1,5 +1,18 @@
 services:
+  temporal_db_check:
+    extends:
+      file: docker-compose.temporal.yaml
+      service: temporal_db_check
+
+  temporal:
+    extends:
+      file: docker-compose.temporal.yaml
+      service: temporal
+
   zoomrec_server:
+    depends_on:
+      temporal:
+        condition: service_healthy
     container_name: zoomrec_server
     image: rkilchmn/zoomrec_server:latest
     build:
@@ -10,6 +23,7 @@ services:
         ZOOMREC_USER_GID: ${ZOOMREC_USER_GID}
     restart: unless-stopped
     env_file:
+      - ./docker-compose.temporal.env
       - ${ZOOMREC_HOME}/.server.env
     environment:
       - $ZOOMREC_HOME=${ZOOMREC_HOME}
@@ -28,6 +42,9 @@ services:
       - zoomrec-net
 
   zoomrec_client:
+    depends_on:
+      temporal:
+        condition: service_healthy
     container_name: zoomrec_client
     image: rkilchmn/zoomrec_client:latest
     restart: unless-stopped
@@ -38,6 +55,7 @@ services:
         ZOOMREC_USER_ID: ${ZOOMREC_USER_ID}
         ZOOMREC_USER_GID: ${ZOOMREC_USER_GID}
     env_file:
+      - ./docker-compose.temporal.env
       - ${ZOOMREC_HOME}/.client.env
     environment:
       - $ZOOMREC_HOME=${ZOOMREC_HOME}

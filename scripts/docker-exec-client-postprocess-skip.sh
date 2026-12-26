@@ -1,15 +1,10 @@
 #!/bin/bash
 
-# Step to event ID mapping
-declare -A STEP_TO_EVENT_ID=(
-    ["transcribe"]=21
-    ["custom"]=27
-    ["upload"]=39
-)
+set -euo pipefail
 
 usage() {
     echo "Usage: $0 <workflow-id> <step-to-skip>"
-    echo "Available steps: ${!STEP_TO_EVENT_ID[*]}"
+    echo "Available steps: transcribe custom upload"
     echo "Example:"
     echo "  $0 workflow-id transcribe"
     echo "  $0 workflow-id custom"
@@ -25,31 +20,49 @@ fi
 WORKFLOW_ID=$1
 STEP=$2
 
-# Validate the step
-if [[ -z "${STEP_TO_EVENT_ID[$STEP]}" ]]; then
-    echo "Error: Invalid step '$STEP'"
-    echo "Available steps: ${!STEP_TO_EVENT_ID[*]}"
-    exit 1
-fi
+case "$STEP" in
+    transcribe|custom|upload) ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac
 
-# Get the event ID for the step
-EVENT_ID=${STEP_TO_EVENT_ID[$STEP]}
+TEMPORAL=(docker exec zoomrec_temporal temporal)
+NAMESPACE=zoomrec-client
 
-# Create JSON array with the step to skip
-JSON_INPUT="[\"$STEP\"]"
+# Use the workflow task that scheduled this activity as the reset point.
+EVENT_ID=$(
+    "${TEMPORAL[@]}" workflow show --namespace "$NAMESPACE" --workflow-id "$WORKFLOW_ID" --output json |
+        python3 -c '
+import base64
+import json
+import sys
 
-echo "Sending skip signal for step: $STEP (event ID: $EVENT_ID)"
+step = sys.argv[1]
+for event in json.load(sys.stdin)["events"]:
+    attributes = event.get("activityTaskScheduledEventAttributes", {})
+    if attributes.get("activityType", {}).get("name") != "executePostprocessStep":
+        continue
+    payload = attributes["input"]["payloads"][0]["data"]
+    if json.loads(base64.b64decode(payload)).get("step") == step:
+        print(attributes["workflowTaskCompletedEventId"])
+        break
+else:
+    sys.exit(f"No scheduled postprocessing activity found for {step!r}")
+' "$STEP"
+)
 
-docker exec -u zoomrec zoomrec_client /home/zoomrec/.temporalio/bin/temporal \
-    workflow signal \
+echo "Sending skip signal for step: $STEP"
+"${TEMPORAL[@]}" workflow signal \
+    --namespace "$NAMESPACE" \
     --workflow-id "$WORKFLOW_ID" \
     --name skipSteps \
-    --input "$JSON_INPUT"
+    --input "[\"$STEP\"]"
 
-echo "Resetting workflow to before step: $STEP"
-docker exec -u zoomrec zoomrec_client /home/zoomrec/.temporalio/bin/temporal \
-    workflow reset \
-    --namespace default \
+echo "Resetting workflow at event $EVENT_ID"
+"${TEMPORAL[@]}" workflow reset \
+    --namespace "$NAMESPACE" \
     --workflow-id "$WORKFLOW_ID" \
-    --event-id "$((EVENT_ID - 1))" \
+    --event-id "$EVENT_ID" \
     --reason "Reset to before $STEP step"
