@@ -1061,8 +1061,7 @@ async def _manage_api_keys(update, command, args):
                     f"API key ID: {created['key_id']}\n"
                     f"Scope: {created['scope']}\n"
                     f"API key: {created['api_key']}\n"
-                    "Save this key now. It will only be shown once.",
-                    protect_content=True)
+                    "Save this key now. It will only be shown once.")
             elif command == CMD_REVOKE_API_KEY:
                 await asyncio.to_thread(api.revoke_for_telegram, chat.id, key_id, login)
                 await message.reply_text(f"Revoked API key {key_id}.")
