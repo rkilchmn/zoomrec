@@ -18,6 +18,7 @@ class ApiKeyField(Enum):
     EXPIRES_AT = 'expires_at'  # ISO timestamp or NULL (never expires)
     CREATED_TIMESTAMP = 'created_timestamp'
     LAST_UPDATED_TIMESTAMP = 'last_updated_timestamp'
+    KEY_ID = 'key_id'  # Public identifier, independent of the secret and internal PK
 
     def __str__(self):
         return self.value
@@ -50,7 +51,7 @@ API_KEY_DEFAULT_VALUES = {
 class ApiKeys(ABC):
     @staticmethod
     def nameStr(api_key):
-        return (f"API key '{api_key.get(ApiKeyField.KEY.value)}' for user "
+        return (f"API key '{api_key.get(ApiKeyField.KEY_ID.value)}' for user "
                 f"'{api_key.get(ApiKeyField.USER_KEY.value)}' "
                 f"({api_key.get(ApiKeyField.SCOPE.value)}, {api_key.get(ApiKeyField.STATUS.value)})")
 
@@ -180,6 +181,7 @@ class SQLLiteApiKeys(ApiKeys):
             ApiKeyField.EXPIRES_AT.value: ('TIMESTAMP', 'NULL'),
             ApiKeyField.CREATED_TIMESTAMP.value: ('TIMESTAMP', 'DEFAULT CURRENT_TIMESTAMP'),
             ApiKeyField.LAST_UPDATED_TIMESTAMP.value: ('TIMESTAMP', 'DEFAULT CURRENT_TIMESTAMP'),
+            ApiKeyField.KEY_ID.value: ('TEXT', "NOT NULL DEFAULT ''"),
         }
 
     def _get_constraints(self):
@@ -193,6 +195,9 @@ class SQLLiteApiKeys(ApiKeys):
 
         with self._get_connection() as conn:
             initialize_table(conn, 'api_keys', self._get_schema(), self._get_constraints())
+            # SQLite requires a constant default when adding a column to an existing table.
+            conn.execute("UPDATE api_keys SET key_id = lower(hex(randomblob(8))) WHERE key_id = ''")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_key_id ON api_keys(key_id)")
             # key_hash equality lookup is served by its UNIQUE index; also index the owner FK
             conn.execute(f"CREATE INDEX IF NOT EXISTS idx_api_keys_{ApiKeyField.USER_KEY.value} "
                          f"ON api_keys({ApiKeyField.USER_KEY.value})")
@@ -207,6 +212,7 @@ class SQLLiteApiKeys(ApiKeys):
 
         if not api_key.get(ApiKeyField.KEY.value):
             api_key[ApiKeyField.KEY.value] = shortuuid.uuid()
+        api_key[ApiKeyField.KEY_ID.value] = secrets.token_hex(8)
         api_key[ApiKeyField.CREATED_TIMESTAMP.value] = ApiKeys.now().isoformat()
         api_key[ApiKeyField.LAST_UPDATED_TIMESTAMP.value] = api_key[ApiKeyField.CREATED_TIMESTAMP.value]
 
@@ -245,15 +251,21 @@ class SQLLiteApiKeys(ApiKeys):
             if conditions:
                 sql_query += ' WHERE ' + ' AND '.join(conditions)
             cursor.execute(sql_query, parameters)
-            rows = cursor.fetchall()
-            if rows:
-                field_names = [field.value for field in ApiKeyField]
-                return [{field_names[i]: row[i] for i in range(len(field_names))} for row in rows]
-            return []
+            field_names = [column[0] for column in cursor.description]
+            return [dict(zip(field_names, row)) for row in cursor.fetchall()]
 
     def get_by_key_hash(self, key_hash):
         matches = self.get(filters=[[ApiKeyField.KEY_HASH.value, '=', key_hash]])
         return matches[0] if len(matches) == 1 else None
+
+    def revoke(self, key_id, user_key):
+        """Revoke only the owner's key, including on repeated requests."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                '''UPDATE api_keys SET status = ?, last_updated_timestamp = ?
+                   WHERE key_id = ? AND user_key = ?''',
+                (ApiKeyStatus.REVOKED.value, ApiKeys.now().isoformat(), key_id, user_key))
+            return cursor.rowcount == 1
 
     def validate_api_key(self, raw_key):
         """Return the api key record for a raw key if it exists and is currently active, else None."""
@@ -268,13 +280,13 @@ class SQLLiteApiKeys(ApiKeys):
                 try:
                     record = dict(record)
                     record[ApiKeyField.STATUS.value] = ApiKeyStatus.EXPIRED.value
-                    self.update(record)
+                    self.update(record, expected_status=ApiKeyStatus.ACTIVE.value)
                 except Exception:
                     pass
             return None
         return record
 
-    def update(self, api_key):
+    def update(self, api_key, expected_status=None):
         api_key = ApiKeys.clean(api_key)
         api_key = ApiKeys.set_missing_defaults(api_key)
         ApiKeys.validate(api_key)
@@ -283,16 +295,22 @@ class SQLLiteApiKeys(ApiKeys):
         if not old_records:
             raise ValueError(f"API key record not found for key: '{api_key.get(ApiKeyField.KEY.value)}'")
         old_record = old_records[0]
+        api_key[ApiKeyField.KEY_ID.value] = old_record[ApiKeyField.KEY_ID.value]
 
         api_key[ApiKeyField.LAST_UPDATED_TIMESTAMP.value] = ApiKeys.now().isoformat()
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
             set_clause = ", ".join([f"{key} = ?" for key in api_key.keys()])
-            cursor.execute(f'''
-                UPDATE api_keys SET {set_clause}
-                WHERE {ApiKeyField.KEY.value} = ?
-            ''', list(api_key.values()) + [api_key[ApiKeyField.KEY.value]])
+            query = f"UPDATE api_keys SET {set_clause} WHERE {ApiKeyField.KEY.value} = ?"
+            parameters = list(api_key.values()) + [api_key[ApiKeyField.KEY.value]]
+            if expected_status is not None:
+                # An expiry check must not overwrite a concurrent revocation.
+                query += f" AND {ApiKeyField.STATUS.value} = ?"
+                parameters.append(expected_status)
+            cursor.execute(query, parameters)
+            if cursor.rowcount == 0:
+                return old_record
             conn.commit()
 
         if self.stateChanged:

@@ -13,8 +13,13 @@ if __version_info__ < (20, 0, 0, "alpha", 1):
 from telegram import ForceReply, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from datetime import datetime
+import asyncio
 import os
+from requests.exceptions import HTTPError, RequestException
 
+from shared.api_keys_api import ApiKeyAPI
+from shared.api_keys import ApiKeyScope
+from shared.msg_telegram import is_telegram_admin as is_admin
 from shared.events_api import EventAPI
 from shared.users_api import UserAPI
 from shared.access_api import AccessAPI, EXPIRE_AFTER_SECONDS
@@ -35,11 +40,6 @@ TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 SERVER_URL = os.getenv('SERVER_URL')
 SERVER_USERNAME = os.getenv('SERVER_USERNAME')
 SERVER_PASSWORD = os.getenv('SERVER_PASSWORD')
-
-# telegram bot admin user ids
-TELEGRAM_BOT_ADMIN_USERIDS = os.getenv('TELEGRAM_BOT_ADMIN_USERIDS', '')
-# Parse admin user IDs into an array once at the beginning
-ADMIN_USER_IDS = [str(user_id.strip()) for user_id in TELEGRAM_BOT_ADMIN_USERIDS.split(',') if user_id.strip()] if TELEGRAM_BOT_ADMIN_USERIDS else []
 
 # Define the number of events per page
 PAGE_EVENTS = 5
@@ -72,6 +72,14 @@ CMD_ADD_ACCESS = "add_access"
 CMD_LIST_ACCESS = "list_access"
 CMD_MODIFY_ACCESS = "modify_access"
 CMD_DELETE_ACCESS = "delete_access"
+
+CMD_CREATE_API_KEY = "create_api_key"
+CMD_LIST_API_KEY = "list_api_key"
+CMD_REVOKE_API_KEY = "revoke_api_key"
+USAGE_CREATE_API_KEY = (f"/{CMD_CREATE_API_KEY} <scope> [login] - create a key and show its secret once. "
+                        f"Available scopes: {', '.join(scope.value for scope in ApiKeyScope)}")
+USAGE_LIST_API_KEY = f"/{CMD_LIST_API_KEY} [login] - list your keys and their IDs"
+USAGE_REVOKE_API_KEY = f"/{CMD_REVOKE_API_KEY} <key_id> [login] - revoke a key by ID"
 
 # sample requests for events
 EXAMPLE_ADD_EVENT1   = f'/{CMD_ADD_EVENT} "important meeting" johndoe 31/12/2025 14:00 America/New_York 60 123456789 mymeetingpassword'
@@ -1001,6 +1009,94 @@ async def client_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception as e:
         await update.message.reply_text(f"Error: {str(e)}")
 
+async def _send_api_key_list(message, records):
+    if not records:
+        await message.reply_text("No API keys found.")
+        return
+
+    page = ""
+    for record in records:
+        line = (f"{record['key_id']} · {record['status']} · {record['scope']} · "
+                f"Expires: {record['expires_at'] or 'never'}")
+        if page and len(page) + len(line) + 1 > 4096:
+            await message.reply_text(page)
+            page = ""
+        page = f"{page}\n{line}" if page else line
+    await message.reply_text(page)
+
+
+async def _manage_api_keys(update, command, args):
+    message = update.message
+    chat = update.effective_chat
+    if chat.type != "private" or chat.id != update.effective_user.id:
+        await message.reply_text("Use a private chat with the bot to manage API keys.")
+        return
+
+    if command == CMD_CREATE_API_KEY:
+        if len(args) not in (1, 2) or args[0] not in {scope.value for scope in ApiKeyScope}:
+            await message.reply_text(USAGE_CREATE_API_KEY)
+            return
+        scope = args.pop(0)
+    elif command == CMD_REVOKE_API_KEY:
+        if len(args) not in (1, 2):
+            await message.reply_text(USAGE_REVOKE_API_KEY)
+            return
+        key_id = args.pop(0)
+        if len(key_id) != 16 or any(char not in "0123456789abcdef" for char in key_id):
+            await message.reply_text(f"Use the key ID from /{CMD_LIST_API_KEY}.")
+            return
+    elif len(args) > 1:
+        await message.reply_text(USAGE_LIST_API_KEY)
+        return
+
+    login = args[0] if args else None
+    if args and not is_admin(update.effective_user.id):
+        await message.reply_text("Only Telegram admins can specify a login.")
+        return
+    try:
+        with ApiKeyAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as api:
+            if command == CMD_CREATE_API_KEY:
+                created = await asyncio.to_thread(api.create_for_telegram, chat.id, scope, login)
+                await message.reply_text(
+                    f"API key ID: {created['key_id']}\n"
+                    f"Scope: {created['scope']}\n"
+                    f"API key: {created['api_key']}\n"
+                    "Save this key now. It will only be shown once.",
+                    protect_content=True)
+            elif command == CMD_REVOKE_API_KEY:
+                await asyncio.to_thread(api.revoke_for_telegram, chat.id, key_id, login)
+                await message.reply_text(f"Revoked API key {key_id}.")
+            else:
+                records = await asyncio.to_thread(api.get_for_telegram, chat.id, login)
+                await _send_api_key_list(message, records)
+    except HTTPError as error:
+        if (error.response.status_code in (400, 403, 404, 409)
+                and error.response.headers.get("Content-Type", "").startswith("application/json")):
+            await message.reply_text(error.response.json()["error"])
+        else:
+            await message.reply_text("The server could not complete the API key request.")
+    except RequestException:
+        await message.reply_text("Could not reach the API key service.")
+
+
+async def create_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _manage_api_keys(update, CMD_CREATE_API_KEY, parse_quoted_args(context.args))
+
+
+async def list_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _manage_api_keys(update, CMD_LIST_API_KEY, parse_quoted_args(context.args))
+
+
+async def revoke_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _manage_api_keys(update, CMD_REVOKE_API_KEY, parse_quoted_args(context.args))
+
+
+async def api_key_alias(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Telegram command entities stop at a hyphen, so match the full message text.
+    command, *args = update.message.text.split()
+    await _manage_api_keys(update, command[1:].replace("-", "_").lower(), parse_quoted_args(args))
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send a message when the command /help is issued."""
     response = f"Use these commands to manage events:\n"
@@ -1023,6 +1119,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     response += f"{USAGE_LIST_ACCESS}\n"
     response += f"{USAGE_MODIFY_ACCESS}\n"
     response += f"{USAGE_DELETE_ACCESS}\n"
+    response += "\nManage your API keys in a private chat. Only admins can specify a login to select an account.\n"
+    response += f"{USAGE_CREATE_API_KEY}\n{USAGE_LIST_API_KEY}\n{USAGE_REVOKE_API_KEY}\n\n"
     response += f"Other useful commands:\n"
     response += f"{USAGE_INFO}\n"
     await update.message.reply_text(response)
@@ -1036,10 +1134,6 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Invalid command. Use /help to see a list of available commands.")
-
-# Helper function to check if a user is an admin
-def is_admin(user_id):
-    return str(user_id) in ADMIN_USER_IDS
 
 # Helper function to filter events based on user permissions
 def filter_events_by_permission(user_id, chat_id, events_list):
@@ -1161,6 +1255,11 @@ def start_bot() -> None:
     application.add_handler(CommandHandler(CMD_LIST_ACCESS, list_access))
     application.add_handler(CommandHandler(CMD_MODIFY_ACCESS, modify_access))
     application.add_handler(CommandHandler(CMD_DELETE_ACCESS, delete_access))
+    application.add_handler(CommandHandler(CMD_CREATE_API_KEY, create_api_key))
+    application.add_handler(CommandHandler(CMD_LIST_API_KEY, list_api_key))
+    application.add_handler(CommandHandler(CMD_REVOKE_API_KEY, revoke_api_key))
+    application.add_handler(MessageHandler(
+        filters.Regex(r"(?i)^/(create|list|revoke)_api-key(?:\s|$)"), api_key_alias))
 
     # Add handler for unknown commands (must be added after all other command handlers)
     application.add_handler(MessageHandler(filters.COMMAND, unknown))

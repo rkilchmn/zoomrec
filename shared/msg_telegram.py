@@ -8,6 +8,15 @@ import logging
 # telegram
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_RETRIES = 5
+ADMIN_USER_IDS = {
+    user_id.strip() for user_id in os.getenv('TELEGRAM_BOT_ADMIN_USERIDS', '').split(',')
+    if user_id.strip()
+}
+
+
+def is_telegram_admin(user_id):
+    return str(user_id) in ADMIN_USER_IDS
+
 
 @retry(
     stop=stop_after_attempt(TELEGRAM_RETRIES),

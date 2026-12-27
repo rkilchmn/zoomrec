@@ -7,7 +7,8 @@ import glob
 from typing import Any, Dict, List, Optional, Set, TypeVar, Union, Tuple
 from shared.events import Events, EventStatus, EventField, SQLLiteEvents, EventType, EventInstructionAttribute, EventInstructionProcess
 from urllib.parse import unquote, quote, urlparse
-from shared.users import SQLLiteUser, Users, UserField
+from shared.users import SQLLiteUser, Users, UserField, MessengerAttribute
+from shared.msg_telegram import is_telegram_admin
 from shared.access import SQLLiteAccess, AccessField, AccessType, Access
 from shared.api_keys import SQLLiteApiKeys, ApiKeys, ApiKeyField, ApiKeyStatus, ApiKeyScope
 from shared.password import verify_password, hash_password
@@ -82,6 +83,7 @@ ALLOWED_FILTER_FIELDS = frozenset({
     AccessField.LAST_UPDATED_TIMESTAMP.value,
     # API key fields
     ApiKeyField.KEY.value,
+    ApiKeyField.KEY_ID.value,
     ApiKeyField.USER_KEY.value,
     ApiKeyField.KEY_HASH.value,
     ApiKeyField.SCOPE.value,
@@ -940,6 +942,69 @@ def get_event():
 # Dummy bcrypt hash so credential checks take equally long for unknown logins
 _DUMMY_PASSWORD_HASH = hash_password('dummy-password-for-timing')
 
+def _issue_api_key(user_key, options):
+    raw_key = ApiKeys.generate_raw_key()
+    record = {
+        ApiKeyField.USER_KEY.value: user_key,
+        ApiKeyField.KEY_HASH.value: ApiKeys.hash_key(raw_key),
+        ApiKeyField.SCOPE.value: options.get(ApiKeyField.SCOPE.value) or ApiKeyScope.CREATE_EVENT.value,
+        ApiKeyField.STATUS.value: options.get(ApiKeyField.STATUS.value) or ApiKeyStatus.ACTIVE.value,
+        ApiKeyField.EXPIRES_AT.value: options.get(ApiKeyField.EXPIRES_AT.value),
+    }
+    created = _public_api_key(api_keys.create(record))
+    created['api_key'] = raw_key
+    return jsonify(created), 201
+
+
+@app.route(f"{constants.ROUTE_API_KEY}/telegram", methods=['GET', 'POST', 'PUT'])
+@basic_auth.required
+def telegram_api_keys():
+    """Manage the linked account, or an account selected by a Telegram admin."""
+    chat_id = request.args.get('telegram_chat_id', '')
+    if not chat_id.isascii() or not chat_id.isdecimal() or chat_id.startswith('0'):
+        return jsonify({"error": "A private Telegram chat ID is required."}), 400
+    login = request.args.get('login')
+    if login is not None:
+        if not is_telegram_admin(chat_id):
+            return jsonify({"error": "Only Telegram admins can specify a login."}), 403
+        accounts = users.get(filters=[[UserField.LOGIN.value, '=', login]])
+        if not accounts:
+            return jsonify({"error": "Account not found."}), 404
+    else:
+        accounts = [
+            user for user in users.get()
+            if user.get(UserField.MESSENGER.value)
+            and Users.get_messenger_attribute(MessengerAttribute.TELEGRAM_CHAT_ID, user) == chat_id
+        ]
+        if not accounts:
+            return jsonify({"error": "No account is linked to this Telegram chat."}), 403
+        if len(accounts) > 1:
+            if is_telegram_admin(chat_id):
+                return jsonify({"error": "Multiple accounts are linked. Specify a login."}), 409
+            return jsonify({"error": "Multiple accounts are linked. Ask an admin to resolve the link."}), 409
+
+    user_key = accounts[0][UserField.KEY.value]
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    if request.method == 'POST':
+        scope = data.get(ApiKeyField.SCOPE.value)
+        if not isinstance(scope, str) or scope not in {item.value for item in ApiKeyScope}:
+            supported = ', '.join(item.value for item in ApiKeyScope)
+            return jsonify({"error": f"Choose a supported scope. Available scopes: {supported}."}), 400
+        return _issue_api_key(user_key, {ApiKeyField.SCOPE.value: scope})
+    if request.method == 'PUT':
+        key_id = data.get(ApiKeyField.KEY_ID.value)
+        if not isinstance(key_id, str) or not key_id:
+            return jsonify({"error": "A key ID is required."}), 400
+        if not api_keys.revoke(key_id, user_key):
+            return jsonify({"error": "API key not found for this account."}), 404
+        return jsonify({ApiKeyField.KEY_ID.value: key_id, ApiKeyField.STATUS.value: ApiKeyStatus.REVOKED.value})
+
+    records = api_keys.get(filters=[[ApiKeyField.USER_KEY.value, '=', user_key]])
+    return jsonify([_public_api_key(record) for record in records])
+
+
 @app.route(f"{constants.ROUTE_API_KEY}", methods=['POST'])
 def create_api_key():
     """Create an API key for the authenticated user.
@@ -966,17 +1031,7 @@ def create_api_key():
         if not user or not password_ok:
             return jsonify({"error": "Invalid credentials"}), 401
 
-        raw_key = ApiKeys.generate_raw_key()
-        record = {
-            ApiKeyField.USER_KEY.value: user[UserField.KEY.value],
-            ApiKeyField.KEY_HASH.value: ApiKeys.hash_key(raw_key),
-            ApiKeyField.SCOPE.value: data.get(ApiKeyField.SCOPE.value) or ApiKeyScope.CREATE_EVENT.value,
-            ApiKeyField.STATUS.value: data.get(ApiKeyField.STATUS.value) or ApiKeyStatus.ACTIVE.value,
-            ApiKeyField.EXPIRES_AT.value: data.get(ApiKeyField.EXPIRES_AT.value),
-        }
-        created = _public_api_key(api_keys.create(record))
-        created['api_key'] = raw_key  # shown once at creation; only its hash is stored
-        return jsonify(created), 201
+        return _issue_api_key(user[UserField.KEY.value], data)
     except Exception as e:
         app.logger.error(f"Error in create_api_key: {str(e)}", exc_info=True)
         return jsonify({"error": str(e)}), 500
@@ -991,7 +1046,8 @@ def list_api_keys():
             return jsonify(filter_response_fields(
                 data=records,
                 fields_param=request.args.get('fields'),
-                required_fields={ApiKeyField.KEY.value, ApiKeyField.USER_KEY.value, ApiKeyField.STATUS.value})), 200
+                required_fields={ApiKeyField.KEY.value, ApiKeyField.KEY_ID.value,
+                                 ApiKeyField.USER_KEY.value, ApiKeyField.STATUS.value})), 200
         return jsonify({}), 204
     except Exception as e:
         app.logger.error(f"Error in list_api_keys: {str(e)}", exc_info=True)
