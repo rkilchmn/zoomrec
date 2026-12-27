@@ -10,7 +10,7 @@ from .users import UserField
 
 # IMPORTANT: ordering needs to align with table create
 class ApiKeyField(Enum):
-    KEY = 'key'  # Internal technical key (shortuuid PK)
+    KEY = 'key'  # Public identifier and primary key
     USER_KEY = 'user_key'  # Foreign key referencing the owning user
     KEY_HASH = 'key_hash'  # SHA-256 hex digest of the raw API key (unique, indexed)
     SCOPE = 'scope'  # Comma-separated scopes, e.g. 'create_event'
@@ -18,7 +18,6 @@ class ApiKeyField(Enum):
     EXPIRES_AT = 'expires_at'  # ISO timestamp or NULL (never expires)
     CREATED_TIMESTAMP = 'created_timestamp'
     LAST_UPDATED_TIMESTAMP = 'last_updated_timestamp'
-    KEY_ID = 'key_id'  # Public identifier, independent of the secret and internal PK
 
     def __str__(self):
         return self.value
@@ -51,7 +50,7 @@ API_KEY_DEFAULT_VALUES = {
 class ApiKeys(ABC):
     @staticmethod
     def nameStr(api_key):
-        return (f"API key '{api_key.get(ApiKeyField.KEY_ID.value)}' for user "
+        return (f"API key '{api_key.get(ApiKeyField.KEY.value)}' for user "
                 f"'{api_key.get(ApiKeyField.USER_KEY.value)}' "
                 f"({api_key.get(ApiKeyField.SCOPE.value)}, {api_key.get(ApiKeyField.STATUS.value)})")
 
@@ -77,13 +76,13 @@ class ApiKeys(ABC):
         return api_key
 
     @staticmethod
-    def generate_raw_key():
-        """Generate a new raw API key. Only its hash is ever stored."""
+    def generate_secret():
+        """Generate a new API key secret. Only its hash is ever stored."""
         return 'zr_' + secrets.token_urlsafe(32)
 
     @staticmethod
-    def hash_key(raw_key):
-        return hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+    def hash_key(secret):
+        return hashlib.sha256(secret.encode('utf-8')).hexdigest()
 
     @staticmethod
     def has_scope(api_key, scope):
@@ -181,7 +180,6 @@ class SQLLiteApiKeys(ApiKeys):
             ApiKeyField.EXPIRES_AT.value: ('TIMESTAMP', 'NULL'),
             ApiKeyField.CREATED_TIMESTAMP.value: ('TIMESTAMP', 'DEFAULT CURRENT_TIMESTAMP'),
             ApiKeyField.LAST_UPDATED_TIMESTAMP.value: ('TIMESTAMP', 'DEFAULT CURRENT_TIMESTAMP'),
-            ApiKeyField.KEY_ID.value: ('TEXT', "NOT NULL DEFAULT ''"),
         }
 
     def _get_constraints(self):
@@ -191,13 +189,16 @@ class SQLLiteApiKeys(ApiKeys):
         ]
 
     def _initialize_db(self):
-        from shared.db_migration import initialize_table
+        from shared.db_migration import get_existing_columns, initialize_table
 
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if "key_id" in get_existing_columns(conn, "api_keys"):
+                # Preserve the identifiers already issued to users. No table references api_keys.key.
+                conn.execute("DROP INDEX IF EXISTS idx_api_keys_key_id")
+                conn.execute("UPDATE api_keys SET key = key_id WHERE key_id <> ''")
+                conn.execute("ALTER TABLE api_keys DROP COLUMN key_id")
             initialize_table(conn, 'api_keys', self._get_schema(), self._get_constraints())
-            # SQLite requires a constant default when adding a column to an existing table.
-            conn.execute("UPDATE api_keys SET key_id = lower(hex(randomblob(8))) WHERE key_id = ''")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_key_id ON api_keys(key_id)")
             # key_hash equality lookup is served by its UNIQUE index; also index the owner FK
             conn.execute(f"CREATE INDEX IF NOT EXISTS idx_api_keys_{ApiKeyField.USER_KEY.value} "
                          f"ON api_keys({ApiKeyField.USER_KEY.value})")
@@ -212,7 +213,6 @@ class SQLLiteApiKeys(ApiKeys):
 
         if not api_key.get(ApiKeyField.KEY.value):
             api_key[ApiKeyField.KEY.value] = shortuuid.uuid()
-        api_key[ApiKeyField.KEY_ID.value] = secrets.token_hex(8)
         api_key[ApiKeyField.CREATED_TIMESTAMP.value] = ApiKeys.now().isoformat()
         api_key[ApiKeyField.LAST_UPDATED_TIMESTAMP.value] = api_key[ApiKeyField.CREATED_TIMESTAMP.value]
 
@@ -258,20 +258,20 @@ class SQLLiteApiKeys(ApiKeys):
         matches = self.get(filters=[[ApiKeyField.KEY_HASH.value, '=', key_hash]])
         return matches[0] if len(matches) == 1 else None
 
-    def revoke(self, key_id, user_key):
+    def revoke(self, key, user_key):
         """Revoke only the owner's key, including on repeated requests."""
         with self._get_connection() as conn:
             cursor = conn.execute(
                 '''UPDATE api_keys SET status = ?, last_updated_timestamp = ?
-                   WHERE key_id = ? AND user_key = ?''',
-                (ApiKeyStatus.REVOKED.value, ApiKeys.now().isoformat(), key_id, user_key))
+                   WHERE key = ? AND user_key = ?''',
+                (ApiKeyStatus.REVOKED.value, ApiKeys.now().isoformat(), key, user_key))
             return cursor.rowcount == 1
 
-    def validate_api_key(self, raw_key):
-        """Return the api key record for a raw key if it exists and is currently active, else None."""
-        if not raw_key:
+    def validate_api_key(self, secret):
+        """Return the api key record for a secret if it exists and is currently active, else None."""
+        if not secret:
             return None
-        record = self.get_by_key_hash(ApiKeys.hash_key(raw_key))
+        record = self.get_by_key_hash(ApiKeys.hash_key(secret))
         if not record:
             return None
         if ApiKeys.effective_status(record) != ApiKeyStatus.ACTIVE.value:
@@ -295,7 +295,6 @@ class SQLLiteApiKeys(ApiKeys):
         if not old_records:
             raise ValueError(f"API key record not found for key: '{api_key.get(ApiKeyField.KEY.value)}'")
         old_record = old_records[0]
-        api_key[ApiKeyField.KEY_ID.value] = old_record[ApiKeyField.KEY_ID.value]
 
         api_key[ApiKeyField.LAST_UPDATED_TIMESTAMP.value] = ApiKeys.now().isoformat()
 

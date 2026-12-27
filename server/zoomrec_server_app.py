@@ -7,11 +7,9 @@ import glob
 from typing import Any, Dict, List, Optional, Set, TypeVar, Union, Tuple
 from shared.events import Events, EventStatus, EventField, SQLLiteEvents, EventType, EventInstructionAttribute, EventInstructionProcess
 from urllib.parse import unquote, quote, urlparse
-from shared.users import SQLLiteUser, Users, UserField, MessengerAttribute
-from shared.msg_telegram import is_telegram_admin
+from shared.users import SQLLiteUser, Users, UserField
 from shared.access import SQLLiteAccess, AccessField, AccessType, Access
 from shared.api_keys import SQLLiteApiKeys, ApiKeys, ApiKeyField, ApiKeyStatus, ApiKeyScope
-from shared.password import verify_password, hash_password
 from shared import constants
 import logging
 import json
@@ -83,7 +81,6 @@ ALLOWED_FILTER_FIELDS = frozenset({
     AccessField.LAST_UPDATED_TIMESTAMP.value,
     # API key fields
     ApiKeyField.KEY.value,
-    ApiKeyField.KEY_ID.value,
     ApiKeyField.USER_KEY.value,
     ApiKeyField.KEY_HASH.value,
     ApiKeyField.SCOPE.value,
@@ -939,99 +936,36 @@ def get_event():
 #     lead_time_sec=60&\
 #     trail_time_sec=300"
 # --- API key management (admin, shared Basic auth) ---
-# Dummy bcrypt hash so credential checks take equally long for unknown logins
-_DUMMY_PASSWORD_HASH = hash_password('dummy-password-for-timing')
-
-def _issue_api_key(user_key, options):
-    raw_key = ApiKeys.generate_raw_key()
-    record = {
-        ApiKeyField.USER_KEY.value: user_key,
-        ApiKeyField.KEY_HASH.value: ApiKeys.hash_key(raw_key),
-        ApiKeyField.SCOPE.value: options.get(ApiKeyField.SCOPE.value) or ApiKeyScope.CREATE_EVENT.value,
-        ApiKeyField.STATUS.value: options.get(ApiKeyField.STATUS.value) or ApiKeyStatus.ACTIVE.value,
-        ApiKeyField.EXPIRES_AT.value: options.get(ApiKeyField.EXPIRES_AT.value),
-    }
-    created = _public_api_key(api_keys.create(record))
-    created['api_key'] = raw_key
-    return jsonify(created), 201
-
-
-@app.route(f"{constants.ROUTE_API_KEY}/telegram", methods=['GET', 'POST', 'PUT'])
-@basic_auth.required
-def telegram_api_keys():
-    """Manage the linked account, or an account selected by a Telegram admin."""
-    chat_id = request.args.get('telegram_chat_id', '')
-    if not chat_id.isascii() or not chat_id.isdecimal() or chat_id.startswith('0'):
-        return jsonify({"error": "A private Telegram chat ID is required."}), 400
-    login = request.args.get('login')
-    if login is not None:
-        if not is_telegram_admin(chat_id):
-            return jsonify({"error": "Only Telegram admins can specify a login."}), 403
-        accounts = users.get(filters=[[UserField.LOGIN.value, '=', login]])
-        if not accounts:
-            return jsonify({"error": "Account not found."}), 404
-    else:
-        accounts = [
-            user for user in users.get()
-            if user.get(UserField.MESSENGER.value)
-            and Users.get_messenger_attribute(MessengerAttribute.TELEGRAM_CHAT_ID, user) == chat_id
-        ]
-        if not accounts:
-            return jsonify({"error": "No account is linked to this Telegram chat."}), 403
-        if len(accounts) > 1:
-            if is_telegram_admin(chat_id):
-                return jsonify({"error": "Multiple accounts are linked. Specify a login."}), 409
-            return jsonify({"error": "Multiple accounts are linked. Ask an admin to resolve the link."}), 409
-
-    user_key = accounts[0][UserField.KEY.value]
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
-    if request.method == 'POST':
-        scope = data.get(ApiKeyField.SCOPE.value)
-        if not isinstance(scope, str) or scope not in {item.value for item in ApiKeyScope}:
-            supported = ', '.join(item.value for item in ApiKeyScope)
-            return jsonify({"error": f"Choose a supported scope. Available scopes: {supported}."}), 400
-        return _issue_api_key(user_key, {ApiKeyField.SCOPE.value: scope})
-    if request.method == 'PUT':
-        key_id = data.get(ApiKeyField.KEY_ID.value)
-        if not isinstance(key_id, str) or not key_id:
-            return jsonify({"error": "A key ID is required."}), 400
-        if not api_keys.revoke(key_id, user_key):
-            return jsonify({"error": "API key not found for this account."}), 404
-        return jsonify({ApiKeyField.KEY_ID.value: key_id, ApiKeyField.STATUS.value: ApiKeyStatus.REVOKED.value})
-
-    records = api_keys.get(filters=[[ApiKeyField.USER_KEY.value, '=', user_key]])
-    return jsonify([_public_api_key(record) for record in records])
-
-
 @app.route(f"{constants.ROUTE_API_KEY}", methods=['POST'])
+@basic_auth.required
 def create_api_key():
-    """Create an API key for the authenticated user.
-
-    The payload carries the user's own login + password; the user is looked
-    up by login and the password verified against its stored hash before
-    anything is applied. Only then is a key issued for that user.
-    """
+    """Issue a key for the account identified by user_key."""
     try:
-        data = request.json or {}
-        login = data.get(UserField.LOGIN.value)
-        plain_password = data.get(UserField.PASSWORD.value)
-        if not login or plain_password is None:
-            return jsonify({"error": "login and password are required"}), 400
-        if not isinstance(plain_password, str):
-            return jsonify({"error": "password must be a string"}), 400
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON object is required."}), 400
+        user_key = data.get(ApiKeyField.USER_KEY.value)
+        if not isinstance(user_key, str) or not user_key.strip():
+            return jsonify({"error": "user_key is required."}), 400
+        if not users.get(filters=[[UserField.KEY.value, '=', user_key]]):
+            return jsonify({"error": "Account not found."}), 404
 
-        found = users.get(filters=[[UserField.LOGIN.value, '=', login]])
-        user = found[0] if found else None
-        # always run a bcrypt check (dummy hash for unknown logins) so the
-        # response time does not reveal whether the login exists
-        password_ok = verify_password(plain_password,
-                                      user[UserField.PASSWORD.value] if user else _DUMMY_PASSWORD_HASH)
-        if not user or not password_ok:
-            return jsonify({"error": "Invalid credentials"}), 401
+        scope = data.get(ApiKeyField.SCOPE.value) or ApiKeyScope.CREATE_EVENT.value
+        if not isinstance(scope, str) or scope not in {item.value for item in ApiKeyScope}:
+            return jsonify({"error": "Choose a supported scope."}), 400
 
-        return _issue_api_key(user[UserField.KEY.value], data)
+        secret = ApiKeys.generate_secret()
+        record = {
+            ApiKeyField.USER_KEY.value: user_key,
+            ApiKeyField.KEY_HASH.value: ApiKeys.hash_key(secret),
+            ApiKeyField.SCOPE.value: scope,
+            ApiKeyField.EXPIRES_AT.value: data.get(ApiKeyField.EXPIRES_AT.value),
+        }
+        created = _public_api_key(api_keys.create(record))
+        created['secret'] = secret
+        return jsonify(created), 201
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
     except Exception as e:
         app.logger.error(f"Error in create_api_key: {str(e)}", exc_info=True)
         return jsonify({"error": str(e)}), 500
@@ -1046,8 +980,8 @@ def list_api_keys():
             return jsonify(filter_response_fields(
                 data=records,
                 fields_param=request.args.get('fields'),
-                required_fields={ApiKeyField.KEY.value, ApiKeyField.KEY_ID.value,
-                                 ApiKeyField.USER_KEY.value, ApiKeyField.STATUS.value})), 200
+                required_fields={ApiKeyField.KEY.value, ApiKeyField.USER_KEY.value,
+                                 ApiKeyField.STATUS.value})), 200
         return jsonify({}), 204
     except Exception as e:
         app.logger.error(f"Error in list_api_keys: {str(e)}", exc_info=True)
@@ -1058,6 +992,15 @@ def list_api_keys():
 def update_api_key(key):
     try:
         data = request.json or {}
+        user_key = request.args.get(ApiKeyField.USER_KEY.value)
+        if user_key is not None:
+            # Check ownership in the same SQL statement that revokes the key.
+            if not user_key or data != {ApiKeyField.STATUS.value: ApiKeyStatus.REVOKED.value}:
+                return jsonify({"error": "An account-scoped update requires a revocation."}), 400
+            if not api_keys.revoke(key, user_key):
+                return jsonify({"error": "API key not found for this account."}), 404
+            return jsonify({ApiKeyField.KEY.value: key, ApiKeyField.STATUS.value: ApiKeyStatus.REVOKED.value})
+
         found = api_keys.get(filters=[[ApiKeyField.KEY.value, '=', key]])
         if not found:
             return jsonify({"error": "API key not found"}), 404
@@ -1086,12 +1029,12 @@ def delete_api_key(key):
 @app.route(f"{constants.ROUTE_EXTERNAL_EVENT}", methods=['POST'])
 def create_external_event():
     try:
-        raw_key = request.headers.get('X-API-Key')
-        if not raw_key:
+        secret = request.headers.get('X-API-Key')
+        if not secret:
             authorization = request.headers.get('Authorization', '')
             if authorization.lower().startswith('bearer '):
-                raw_key = authorization[7:].strip()
-        record = api_keys.validate_api_key(raw_key) if raw_key else None
+                secret = authorization[7:].strip()
+        record = api_keys.validate_api_key(secret) if secret else None
         if not record:
             return jsonify({"error": "Invalid API key"}), 401
         if not ApiKeys.has_scope(record, ApiKeyScope.CREATE_EVENT.value):

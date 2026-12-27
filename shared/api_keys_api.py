@@ -4,7 +4,6 @@ from urllib3.util.retry import Retry
 
 from .api_keys import ApiKeyField
 from .constants import ROUTE_API_KEY
-from .users import UserField
 
 
 class ApiKeyAPI:
@@ -35,11 +34,10 @@ class ApiKeyAPI:
         response.raise_for_status()
         return response.json()
 
-    def create(self, login, password, scope=None, expires_at=None):
-        """Issue a key using the account's credentials. The secret is returned once."""
+    def create(self, user_key, scope=None, expires_at=None):
+        """Issue a key for the specified account. The secret is returned once."""
         data = {
-            UserField.LOGIN.value: login,
-            UserField.PASSWORD.value: password,
+            ApiKeyField.USER_KEY.value: user_key,
             ApiKeyField.SCOPE.value: scope,
             ApiKeyField.EXPIRES_AT.value: expires_at,
         }
@@ -53,21 +51,9 @@ class ApiKeyAPI:
             params[f"Filter.{index}.Value"] = value
         return self._make_request("GET", self.url, params=params)
 
-    def update(self, key, changes):
-        return self._make_request("PUT", f"{self.url}/{key}", json=changes)
+    def update(self, key, changes, user_key=None):
+        params = {ApiKeyField.USER_KEY.value: user_key} if user_key is not None else None
+        return self._make_request("PUT", f"{self.url}/{key}", json=changes, params=params)
 
     def delete(self, key):
         return self._make_request("DELETE", f"{self.url}/{key}")
-
-    def _telegram_request(self, method, chat_id, login, data=None):
-        params = {"telegram_chat_id": chat_id, "login": login}
-        return self._make_request(method, f"{self.url}/telegram", params=params, json=data)
-
-    def create_for_telegram(self, chat_id, scope, login=None):
-        return self._telegram_request("POST", chat_id, login, {ApiKeyField.SCOPE.value: scope})
-
-    def get_for_telegram(self, chat_id, login=None):
-        return self._telegram_request("GET", chat_id, login)
-
-    def revoke_for_telegram(self, chat_id, key_id, login=None):
-        return self._telegram_request("PUT", chat_id, login, {ApiKeyField.KEY_ID.value: key_id})

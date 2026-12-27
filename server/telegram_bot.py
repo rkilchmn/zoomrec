@@ -18,7 +18,7 @@ import os
 from requests.exceptions import HTTPError, RequestException
 
 from shared.api_keys_api import ApiKeyAPI
-from shared.api_keys import ApiKeyScope
+from shared.api_keys import ApiKeyField, ApiKeyScope, ApiKeyStatus
 from shared.msg_telegram import is_telegram_admin as is_admin
 from shared.events_api import EventAPI
 from shared.users_api import UserAPI
@@ -78,8 +78,8 @@ CMD_LIST_API_KEY = "list_api_key"
 CMD_REVOKE_API_KEY = "revoke_api_key"
 USAGE_CREATE_API_KEY = (f"/{CMD_CREATE_API_KEY} <scope> [login] - create a key and show its secret once. "
                         f"Available scopes: {', '.join(scope.value for scope in ApiKeyScope)}")
-USAGE_LIST_API_KEY = f"/{CMD_LIST_API_KEY} [login] - list your keys and their IDs"
-USAGE_REVOKE_API_KEY = f"/{CMD_REVOKE_API_KEY} <key_id> [login] - revoke a key by ID"
+USAGE_LIST_API_KEY = f"/{CMD_LIST_API_KEY} [login] - list your API keys"
+USAGE_REVOKE_API_KEY = f"/{CMD_REVOKE_API_KEY} <key> [login] - revoke an API key"
 
 # sample requests for events
 EXAMPLE_ADD_EVENT1   = f'/{CMD_ADD_EVENT} "important meeting" johndoe 31/12/2025 14:00 America/New_York 60 123456789 mymeetingpassword'
@@ -1014,15 +1014,32 @@ async def _send_api_key_list(message, records):
         await message.reply_text("No API keys found.")
         return
 
-    page = ""
-    for record in records:
-        line = (f"{record['key_id']} · {record['status']} · {record['scope']} · "
-                f"Expires: {record['expires_at'] or 'never'}")
-        if page and len(page) + len(line) + 1 > 4096:
+    page = f"List of {len(records)} API key(s):"
+    for index, record in enumerate(records, start=1):
+        lines = [f"API key {index}:"]
+        for field in ApiKeyField:
+            if field == ApiKeyField.KEY_HASH or field.value not in record:
+                continue
+            value = record[field.value]
+            if field == ApiKeyField.STATUS:
+                value = f"{ApiKeyStatus.get_description(value)} ({value})"
+            elif field == ApiKeyField.EXPIRES_AT and not value:
+                value = "never"
+            lines.append(f"  {field.value}: {value}")
+
+        block = "\n".join(lines)
+        if page and len(page) + len(block) + 2 > 4096:
             await message.reply_text(page)
             page = ""
-        page = f"{page}\n{line}" if page else line
+        page = f"{page}\n\n{block}" if page else block
     await message.reply_text(page)
+
+
+def _api_key_accounts(chat_id, login):
+    with UserAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as user_api:
+        if login is not None:
+            return user_api.get(filters=[[UserField.LOGIN.value, "=", login]])
+        return _users_for_telegram_id(user_api.get(), chat_id)
 
 
 async def _manage_api_keys(update, command, args):
@@ -1041,9 +1058,9 @@ async def _manage_api_keys(update, command, args):
         if len(args) not in (1, 2):
             await message.reply_text(USAGE_REVOKE_API_KEY)
             return
-        key_id = args.pop(0)
-        if len(key_id) != 16 or any(char not in "0123456789abcdef" for char in key_id):
-            await message.reply_text(f"Use the key ID from /{CMD_LIST_API_KEY}.")
+        key = args.pop(0)
+        if not key.isascii() or not key.isalnum():
+            await message.reply_text(f"Use the key from /{CMD_LIST_API_KEY}.")
             return
     elif len(args) > 1:
         await message.reply_text(USAGE_LIST_API_KEY)
@@ -1054,19 +1071,38 @@ async def _manage_api_keys(update, command, args):
         await message.reply_text("Only Telegram admins can specify a login.")
         return
     try:
+        accounts = await asyncio.to_thread(_api_key_accounts, chat.id, login)
+    except Exception:
+        logging.exception("Could not resolve the account for API key management")
+        await message.reply_text("Could not retrieve the account.")
+        return
+    if not accounts:
+        await message.reply_text("Account not found." if login else "No account is linked to this Telegram chat.")
+        return
+    if len(accounts) > 1:
+        if is_admin(chat.id):
+            await message.reply_text("Multiple accounts are linked. Specify a login.")
+        else:
+            await message.reply_text("Multiple accounts are linked. Ask an admin to resolve the link.")
+        return
+
+    user_key = accounts[0][UserField.KEY.value]
+    try:
         with ApiKeyAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as api:
             if command == CMD_CREATE_API_KEY:
-                created = await asyncio.to_thread(api.create_for_telegram, chat.id, scope, login)
+                created = await asyncio.to_thread(api.create, user_key, scope=scope)
                 await message.reply_text(
-                    f"API key ID: {created['key_id']}\n"
-                    f"Scope: {created['scope']}\n"
-                    f"API key: {created['api_key']}\n"
-                    "Save this key now. It will only be shown once.")
+                    f"key: {created['key']}\n"
+                    f"scope: {created['scope']}\n"
+                    f"secret: {created['secret']}\n"
+                    "Save this secret now. It will only be shown once.")
             elif command == CMD_REVOKE_API_KEY:
-                await asyncio.to_thread(api.revoke_for_telegram, chat.id, key_id, login)
-                await message.reply_text(f"Revoked API key {key_id}.")
+                await asyncio.to_thread(
+                    api.update, key, {ApiKeyField.STATUS.value: ApiKeyStatus.REVOKED.value}, user_key=user_key,
+                )
+                await message.reply_text(f"Revoked API key {key}.")
             else:
-                records = await asyncio.to_thread(api.get_for_telegram, chat.id, login)
+                records = await asyncio.to_thread(api.get, filters=[[ApiKeyField.USER_KEY.value, "=", user_key]])
                 await _send_api_key_list(message, records)
     except HTTPError as error:
         if (error.response.status_code in (400, 403, 404, 409)
@@ -1167,19 +1203,18 @@ def filter_users_by_permission(user_id, chat_id, users_list):
     if is_admin(user_id):
         return users_list
     
-    # For non-admin users, filter users based on telegram chat ID
-    filtered_users = []
-    
+    return _users_for_telegram_id(users_list, chat_id)
+
+
+def _users_for_telegram_id(users_list, chat_id):
+    matches = []
     for user in users_list:
-        try:
-            # Check if the telegram chat ID matches
-            telegram_chat_id = Users.get_messenger_attribute(MessengerAttribute.TELEGRAM_CHAT_ID, user)
-            if telegram_chat_id and str(telegram_chat_id) == str(chat_id):
-                filtered_users.append(user)
-        except Exception as e:
-            logging.error(f"Error filtering user {user.get(UserField.KEY.value, 'unknown')}: {str(e)}", exc_info=True)
-    
-    return filtered_users
+        if not isinstance(user.get(UserField.MESSENGER.value), str):
+            continue
+        telegram_chat_id = Users.get_messenger_attribute(MessengerAttribute.TELEGRAM_CHAT_ID, user)
+        if telegram_chat_id and str(telegram_chat_id) == str(chat_id):
+            matches.append(user)
+    return matches
 
 
 def get_user_by_telegram_id(telegram_id):
@@ -1199,29 +1234,10 @@ def get_user_by_telegram_id(telegram_id):
     try:
         logging.debug(f"Looking up user with Telegram ID: {telegram_id}")
         with UserAPI(SERVER_URL, SERVER_USERNAME, SERVER_PASSWORD) as user_api:
-            # Get all users
-            all_users = user_api.get()
-            
-            # Check each user's messenger attributes
-            for user in all_users:
-                try:
-                    # Get the telegram chat ID from the user's messenger attributes
-                    user_telegram_id = Users.get_messenger_attribute(
-                        MessengerAttribute.TELEGRAM_CHAT_ID, 
-                        user
-                    )
-                    
-                    # Check if this user's telegram ID matches
-                    if user_telegram_id and str(user_telegram_id) == str(telegram_id):
-                        logging.debug(f"Found user '{user.get(UserField.LOGIN.value, 'unknown')} "
-                                  f"for Telegram ID {telegram_id}")
-                        return user
-                        
-                except Exception as e:
-                    logging.error(f"Error checking user {user.get(UserField.KEY.value, 'unknown')}: {str(e)}", 
-                                exc_info=True)
-                    continue
-            
+            matches = _users_for_telegram_id(user_api.get(), telegram_id)
+            if matches:
+                return matches[0]
+
             logging.warning(f"No user found for Telegram ID: {telegram_id}")
             return None
             
