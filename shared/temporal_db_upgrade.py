@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detect outdated Temporal SQLite schema at container startup and recreate.
+"""Check the Temporal SQLite schema before a manual upgrade.
 
 Background: Temporal Server 1.31.0 (SQLite schema v1.11) added the
 ``current_chasm_executions`` table for CHASM, and later versions added
@@ -12,7 +12,7 @@ Per Temporal documentation, file-based SQLite schema upgrades are not
 supported ("you must delete the database and create it again to
 upgrade") and there is no SQLite ``update-schema`` tool.
 
-This script runs at container startup (before the Temporal server):
+Run this script with Temporal stopped, before starting the new version:
 - No DB file / empty file -> nothing (server creates a fresh schema).
 - DB has all objects expected by the pinned version -> nothing.
 - DB is missing expected objects (upgrade scenario detected) -> move the
@@ -21,8 +21,7 @@ This script runs at container startup (before the Temporal server):
   preserved for manual restore.
 
 Usage: temporal_db_upgrade.py <db-path> [<db-path> ...]
-Idempotent: safe to run on every container start. When bumping the
-pinned Temporal CLI version in Docker Compose, re-check the release
+When bumping the pinned Temporal CLI version in Docker Compose, re-check the release
 notes' schema changes and extend EXPECTED_OBJECTS accordingly.
 """
 

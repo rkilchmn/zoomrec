@@ -1,9 +1,4 @@
 services:
-  temporal_db_check:
-    extends:
-      file: docker-compose.temporal.yaml
-      service: temporal_db_check
-
   temporal:
     extends:
       file: docker-compose.temporal.yaml

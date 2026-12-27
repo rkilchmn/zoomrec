@@ -1,20 +1,9 @@
 services:
-  temporal_db_check:
-    image: python:3.12-alpine
-    command: ["python", "/temporal_db_upgrade.py", "/data/${TEMPORAL_DB_FILENAME:-temporaldb}"]
-    volumes:
-      - ./shared/temporal_db_upgrade.py:/temporal_db_upgrade.py:ro
-      - ${ZOOMREC_HOME}/data:/data
-    network_mode: none
-
   temporal:
     image: temporalio/temporal:1.11.0
     container_name: zoomrec_temporal
     user: "${ZOOMREC_USER_ID}:${ZOOMREC_USER_GID}"
     restart: unless-stopped
-    depends_on:
-      temporal_db_check:
-        condition: service_completed_successfully
     volumes:
       - ${ZOOMREC_HOME}/data:/data
     command:
