@@ -31,7 +31,7 @@ services:
       - ${ZOOMREC_HOME}/config:/home/zoomrec/config
       - ${ZOOMREC_HOME}/data/sftp-data:/root/sftp-data
     ports:
-      - "${SERVER_PORT_EXPOSED}:${SERVER_PORT}"
+      - "${SERVER_BIND_ADDRESS:-127.0.0.1}:${SERVER_PORT_EXPOSED}:${SERVER_PORT}"
       - "${SSH_PORT_EXPOSED}:${SSH_PORT}"
     networks:
       - zoomrec-net
