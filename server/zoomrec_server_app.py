@@ -1413,8 +1413,7 @@ def _range_response(path, mimetype='video/mp4'):
         # Update headers for partial content
         headers.update({
             'Content-Range': f'bytes {start}-{end}/{file_size}',
-            'Content-Length': str(content_length),
-            'Content-Disposition': f'inline; filename="{os.path.basename(path)}"'
+            'Content-Length': str(content_length)
         })
         
         response = Response(
@@ -1424,6 +1423,13 @@ def _range_response(path, mimetype='video/mp4'):
             direct_passthrough=True
         )
         
+        # Gunicorn encodes headers as Latin-1. Use an encoded UTF-8 filename for Unicode.
+        filename = os.path.basename(path)
+        if filename.isascii():
+            response.headers.set('Content-Disposition', 'inline', filename=filename)
+        else:
+            response.headers['Content-Disposition'] = f"inline; filename*=UTF-8''{quote(filename)}"
+
         # Set appropriate caching headers for streaming
         response.cache_control.no_cache = True
         response.cache_control.no_store = True
