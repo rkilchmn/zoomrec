@@ -20,6 +20,7 @@ import secrets
 with workflow.unsafe.imports_passed_through():
     from shared.events import (
         Events, EventField, EventStatus, EventInstructionAttribute, EventInstructionPostprocess,
+        EventInstructionProcess, INSTRUCTION_VIDEO_DOWNLOAD_YT_DLP,
         INSTRUCTION_UPLOAD_KEY_DELETE, INSTRUCTION_UPLOAD_KEY_FILE_FILTER, INSTRUCTION_ACCESS_HTTP_SERVER,
         INSTRUCTION_ACCESS_KEY, INSTRUCTION_ACCESS_EXPIRE_AFTER_SECONDS,
         INSTRUCTION_ACCESS_NOTIFY_USER, INSTRUCTION_ACCESS_ADDITIONAL_EMAILS,
@@ -32,7 +33,7 @@ with workflow.unsafe.imports_passed_through():
     from shared.access_api import AccessAPI, EXPIRE_AFTER_SECONDS
     from shared.access import AccessField, AccessType
     from shared.utilities import start_logging, start_debug
-    from shared.constants import TEMPORAL_CLIENT_NAMESPACE
+    from shared.constants import TEMPORAL_CLIENT_NAMESPACE, YTDLP_DEFAULTS
     from shared.constants import DATETIME_FORMAT, VIDEO_EXTENSION, DEBUG_MODULE_POSTPROCESS, LOG_POSTPROCESS_FILENAME, SFTP_ADMIN_USERNAME, SFTP_ADMIN_USER_IDENTITY_FILE, SFTP_RECORDINGS_DIR, RECORDINGS_DIR, ROUTE_LIST
 
 
@@ -249,11 +250,6 @@ async def executePostprocessStep(input: executePostprocessStepInput):
         logging.error(f"{get_context_prefix()} Postprocessing step '{input.step}' failed to start.")
         raise RuntimeError(f"Postprocessing step '{input.step}' failed to start.")
 
-# Prefer mp4 video+audio (YouTube m4a audio, Vimeo HLS mp4 audio), then any
-# combined mp4, then generic best video+audio. The ba[ext=mp4] leg matters:
-# Vimeo adaptive audio formats are ext=mp4, so ba[ext=m4a] alone matches nothing.
-YTDLP_FORMAT_SELECTOR = "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/bv*+ba/b"
-
 def _effective_referer(url, referrer, page_url):
     """Referer to send yt-dlp: the embedding page URL.
 
@@ -280,20 +276,23 @@ def _effective_referer(url, referrer, page_url):
         return candidate
     return None
 
-def build_ytdlp_command(url, referrer, filename, page_url=None):
+def build_ytdlp_command(url, referrer, filename, page_url=None, options=None):
     """yt-dlp argv (list form, no shell) downloading to an mp4 file at filename."""
-    command = [sys.executable, "-m", "yt_dlp", "--no-playlist",
-               "-f", YTDLP_FORMAT_SELECTOR,
-               "--merge-output-format", "mp4", "-o", filename]
-    effective_referer = _effective_referer(url, referrer, page_url)
-    if effective_referer:
-        command += ["--referer", effective_referer]
-    command.append(url)
+    settings = {**YTDLP_DEFAULTS, **(options or {})}
+    command = [sys.executable, "-m", "yt_dlp"]
+    if settings["no-playlist"]:
+        command.append("--no-playlist")
+    if settings["referer"] == "auto":
+        settings["referer"] = _effective_referer(url, referrer, page_url)
+    for key in ("format", "merge-output-format", "sponsorblock-remove", "referer"):
+        if settings[key]:
+            command.extend([f"--{key}", settings[key]])
+    command.extend(["-o", filename, "--", url])
     return command
 
-def download_video_file(url, referrer, filename, page_url=None):
+def download_video_file(url, referrer, filename, page_url=None, options=None):
     """Download url to filename (mp4) with yt-dlp. Returns True on verified success."""
-    command = build_ytdlp_command(url, referrer, filename, page_url=page_url)
+    command = build_ytdlp_command(url, referrer, filename, page_url=page_url, options=options)
     logging.info(f"{get_context_prefix()} Downloading video with command: {' '.join(command)}")
     try:
         result = subprocess.run(command, capture_output=True, text=True)
@@ -323,7 +322,10 @@ class YtDownloadInput:
 async def ytDownload(input: YtDownloadInput):
     """Download the video of a VIDEO_DOWNLOAD event to its mp4 file (retried by Temporal)."""
     logging.info(f"{get_context_prefix()} Starting yt-dlp download of '{input.url}' to '{input.filename}' (referrer: {input.referrer}, page_url: {input.page_url})")
-    if not download_video_file(input.url, input.referrer, input.filename, page_url=input.page_url):
+    process = Events.get_instruction_attribute(EventInstructionAttribute.PROCESS, input.event)
+    download = Events.get_process_config(process, EventInstructionProcess.VIDEO_DOWNLOAD.value)
+    options = download.get(INSTRUCTION_VIDEO_DOWNLOAD_YT_DLP)
+    if not download_video_file(input.url, input.referrer, input.filename, page_url=input.page_url, options=options):
         raise RuntimeError(f"yt-dlp download failed for '{input.url}' (referrer: {input.referrer}, page_url: {input.page_url})")
     logging.info(f"{get_context_prefix()} yt-dlp download completed: '{input.filename}'")
 

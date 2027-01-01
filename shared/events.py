@@ -95,6 +95,7 @@ INSTRUCTION_VIDEO_DOWNLOAD_VIDEO_ID = "video-id"
 INSTRUCTION_VIDEO_DOWNLOAD_EMBED_URL = "embed-url"
 INSTRUCTION_VIDEO_DOWNLOAD_REFERRER = "referrer"
 INSTRUCTION_VIDEO_DOWNLOAD_PAGE_URL = "page-url"
+INSTRUCTION_VIDEO_DOWNLOAD_YT_DLP = "yt-dlp"
 
 # Constants for postprocess instruction keys
 
@@ -360,6 +361,16 @@ class Events(ABC):
         
         return matching_indices
     
+    @staticmethod
+    def get_process_config(process, instruction_type):
+        """Return the first matching process step's configuration."""
+        if isinstance(process, list):
+            for step in process:
+                if isinstance(step, dict) and instruction_type in step:
+                    config = step[instruction_type]
+                    return config if isinstance(config, dict) else {}
+        return {}
+
     @staticmethod
     def get_instruction_attribute(instruction: EventInstructionAttribute, event):
         import json

@@ -1,11 +1,12 @@
-# Post-processing pipelines for VIDEO_DOWNLOAD events created via the
-# external API (POST /external/event, customer API key).
+# Download and post-processing settings for VIDEO_DOWNLOAD events.
 #
-# Resolution order (first match wins):
-#   1. users.<login>.domains.<domain>   (longest matching referrer domain)
-#   2. users.<login>.default
-#   3. default                          (global)
-#   4. zoom_ics postprocess from config/email_types.yaml
+# The server fills the video_download step with event metadata and the
+# resolved video-download.yt-dlp settings. An empty section inherits defaults.
+# Each yt-dlp option inherits from global defaults, then user defaults,
+# matching platform domains and finally matching referrer domains.
+# More specific domains override parent domains. The most specific
+# postprocess list replaces the whole pipeline. Its fallback is zoom_ics
+# from config/email_types.yaml.
 #
 # Users may be keyed by login (as below) or by user_key.
 # Domain keys match the referrer host exactly or as a parent domain
@@ -14,6 +15,13 @@
 # Copy this file to config/video_download.yaml and adjust to your setup.
 
 default:
+  video-download:
+    yt-dlp:
+      no-playlist: true
+      format: "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/bv*+ba/b"
+      merge-output-format: mp4
+      sponsorblock-remove: all  # Set to null to disable, or list categories as a comma-separated string.
+      referer: auto  # Use the embedding page, a fixed URL, or null to omit the header.
   postprocess:
     - transcribe: {}
     - upload:
@@ -28,6 +36,9 @@ users:
             delete: true
     domains:
       vimeo.com:
+        video-download:
+          yt-dlp:
+            sponsorblock-remove: null
         postprocess:
           - transcribe: {}
           - upload:

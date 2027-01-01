@@ -116,13 +116,8 @@ def get_instruction_config(process_instructions, instruction_type, config_key, d
     Returns:
         The configured value or default_value
     """
-    if isinstance(process_instructions, list):
-        for step in process_instructions:
-            if isinstance(step, dict) and instruction_type in step:
-                instruction_config = step[instruction_type]
-                if isinstance(instruction_config, dict) and config_key in instruction_config:
-                    return instruction_config[config_key]
-    return default_value
+    config = Events.get_process_config(process_instructions, instruction_type)
+    return config.get(config_key, default_value)
 
 def find_process_id_by_name(process_name):
     list_of_process_objects = []

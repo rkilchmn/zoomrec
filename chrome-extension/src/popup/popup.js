@@ -833,7 +833,7 @@ function buildVideoDownloadPayload(iframe, userKey, when, timezone) {
     id: String(iframe.videoId),
     url: buildPlatformUrl(iframe),
     user_key: userKey,
-    // No "postprocess" entry: the server fills it from config/email_types.yaml (zoom_ics).
+    // The server resolves download options and postprocessing from config/video_download.yaml.
     instruction: JSON.stringify({
       process: [{
         video_download: {

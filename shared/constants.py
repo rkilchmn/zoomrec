@@ -25,7 +25,16 @@ SFTP_DATA_MOUNT_PATH = 'data/sftp-data' # mounted sftp data that can be accessed
 
 # imap bot config
 EMAIL_CONFIG_FILE = 'config/email_types.yaml'
-VIDEO_DOWNLOAD_CONFIG_FILE = 'config/video_download.yaml' # email types (server only)
+VIDEO_DOWNLOAD_CONFIG_FILE = 'config/video_download.yaml' # video downloads (server only)
+
+# Defaults for options omitted from video_download.yaml.
+YTDLP_DEFAULTS = {
+    "no-playlist": True,
+    "format": "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/bv*+ba/b",
+    "merge-output-format": "mp4",
+    "referer": "auto",
+    "sponsorblock-remove": None,
+}
 
 # automation config (client only)
 AUTOMATION_DIR = 'automation' # automation (client only)

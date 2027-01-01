@@ -6,6 +6,7 @@ import os.path
 import glob
 from typing import Any, Dict, List, Optional, Set, TypeVar, Union, Tuple
 from shared.events import Events, EventStatus, EventField, SQLLiteEvents, EventType, EventInstructionAttribute, EventInstructionProcess
+from shared.events import INSTRUCTION_VIDEO_DOWNLOAD_YT_DLP
 from urllib.parse import unquote, quote, urlparse
 from shared.users import SQLLiteUser, Users, UserField
 from shared.access import SQLLiteAccess, AccessField, AccessType, Access
@@ -712,25 +713,6 @@ def _load_zoom_ics_postprocess():
         app.logger.warning(f"Could not load postprocess from email_types.yaml: {e}")
     return None
 
-def _fill_video_download_postprocess(event):
-    """For VIDEO_DOWNLOAD events without postprocess steps, copy them from email_types.yaml (zoom_ics)."""
-    try:
-        if not event or int(event.get(EventField.TYPE.value, 0)) != EventType.VIDEO_DOWNLOAD.value:
-            return event
-        raw = event.get(EventField.INSTRUCTION.value)
-        instruction = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
-        if not isinstance(instruction, dict):
-            instruction = {}
-        if instruction.get(EventInstructionAttribute.POSTPROCESS.value):
-            return event
-        postprocess = _load_zoom_ics_postprocess()
-        if postprocess:
-            instruction[EventInstructionAttribute.POSTPROCESS.value] = postprocess
-            event[EventField.INSTRUCTION.value] = json.dumps(instruction)
-    except Exception as e:
-        app.logger.warning(f"Could not fill video_download postprocess: {e}")
-    return event
-
 def _load_video_download_config():
     """Parsed config/video_download.yaml, or {} if missing/unreadable."""
     try:
@@ -742,81 +724,102 @@ def _load_video_download_config():
         app.logger.warning(f"Could not load video_download.yaml: {e}")
         return {}
 
-def _postprocess_from_config_entry(entry):
-    if isinstance(entry, dict):
-        postprocess = entry.get(EventInstructionAttribute.POSTPROCESS.value)
-        if postprocess:
-            # deep copy via JSON round-trip (YAML values may not be JSON-native)
-            return json.loads(json.dumps(postprocess))
-    return None
+def _video_download_entries(config, login, user_key, referrer_host, platform_host):
+    """Yield matching settings from least to most specific."""
+    default = config.get('default')
+    if isinstance(default, dict):
+        yield default
 
-def _resolve_video_download_postprocess(config, login, user_key, referrer_host, platform_host=None):
-    """Per-user/per-domain postprocess (matched against the referrer host,
-    then the video platform host), then per-user default, then global
-    default, then the zoom_ics postprocess from email_types.yaml."""
-    users_config = (config or {}).get('users') or {}
-    user_entry = None
-    for candidate in (user_key, login):
-        if candidate and candidate in users_config:
-            user_entry = users_config[candidate]
-            break
-    if isinstance(user_entry, dict):
-        for host in (referrer_host, platform_host):
-            if not host:
-                continue
-            best = None
-            best_len = -1
-            for domain, entry in (user_entry.get('domains') or {}).items():
-                d = str(domain).lower().strip('.')
-                if (host == d or host.endswith('.' + d)) and len(d) > best_len:
-                    postprocess = _postprocess_from_config_entry(entry)
-                    if postprocess:
-                        best = postprocess
-                        best_len = len(d)
-            if best:
-                return best
-        postprocess = _postprocess_from_config_entry(user_entry.get('default'))
-        if postprocess:
-            return postprocess
-    postprocess = _postprocess_from_config_entry((config or {}).get('default'))
-    if postprocess:
-        return postprocess
-    return _load_zoom_ics_postprocess()
+    users_config = config.get('users') or {}
+    user_entry = users_config.get(user_key, users_config.get(login))
+    if not isinstance(user_entry, dict):
+        return
+    default = user_entry.get('default')
+    if isinstance(default, dict):
+        yield default
 
-def _apply_video_download_config_postprocess(event, user_key):
-    """Set instruction.postprocess from video_download.yaml (per user/domain) for external events."""
-    try:
-        raw = event.get(EventField.INSTRUCTION.value)
-        instruction = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
-        if not isinstance(instruction, dict):
-            instruction = {}
-        referrer = None
-        platform = None
-        for step in instruction.get(EventInstructionAttribute.PROCESS.value) or []:
-            if isinstance(step, dict) and EventInstructionProcess.VIDEO_DOWNLOAD.value in step:
-                config_step = step[EventInstructionProcess.VIDEO_DOWNLOAD.value] or {}
-                referrer = config_step.get('referrer')
-                platform = config_step.get('platform')
-                break
-        referrer_host = None
-        if referrer and referrer != 'unknown':
-            referrer_host = urlparse(referrer).hostname
-        platform_host = platform.lower() if platform else None
-        login = None
-        try:
-            found = users.get(filters=[[UserField.KEY.value, '=', user_key]])
-            if found:
-                login = found[0].get(UserField.LOGIN.value)
-        except Exception:
-            pass
-        postprocess = _resolve_video_download_postprocess(
-            _load_video_download_config(), login, user_key,
-            referrer_host.lower() if referrer_host else None, platform_host)
+    domains = user_entry.get('domains') or {}
+    for host in (platform_host, referrer_host):
+        if not host:
+            continue
+        matches = []
+        for domain, entry in domains.items():
+            domain = str(domain).lower().strip('.')
+            if isinstance(entry, dict) and (host == domain or host.endswith('.' + domain)):
+                matches.append((domain, entry))
+        for _, entry in sorted(matches, key=lambda match: len(match[0])):
+            yield entry
+
+
+def _apply_video_download_config(event, *, external=False):
+    """Resolve server-owned download settings when a video event is created."""
+    if not event or str(event.get(EventField.TYPE.value)) != str(EventType.VIDEO_DOWNLOAD.value):
+        return event
+
+    raw = event.get(EventField.INSTRUCTION.value)
+    instruction = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+    if not isinstance(instruction, dict):
+        instruction = {}
+    process_key = EventInstructionAttribute.PROCESS.value
+    download_key = EventInstructionProcess.VIDEO_DOWNLOAD.value
+    process = instruction.get(process_key) or []
+    if not isinstance(process, list):
+        raise ValueError("Video download process must be a list")
+    download = None
+    for step in process:
+        if isinstance(step, dict) and download_key in step:
+            if download is not None:
+                raise ValueError("Expected a single video_download step")
+            download = step[download_key] or {}
+            if not isinstance(download, dict):
+                raise ValueError("video_download must be a mapping")
+            step[download_key] = download
+    missing_step = download is None
+    if missing_step:
+        download = {}
+    referrer = download.get('referrer')
+    referrer_host = urlparse(referrer).hostname if referrer and referrer != 'unknown' else None
+    platform_host = (download.get('platform') or '').lower() or urlparse(event.get('url') or '').hostname
+    user_key = event.get(EventField.USER_KEY.value)
+    found = users.get(filters=[[UserField.KEY.value, '=', user_key]]) if user_key else []
+    login = found[0].get(UserField.LOGIN.value) if found else None
+
+    postprocess_key = EventInstructionAttribute.POSTPROCESS.value
+    options_key = INSTRUCTION_VIDEO_DOWNLOAD_YT_DLP
+    postprocess = None
+    options = {}
+    for entry in _video_download_entries(_load_video_download_config(), login, user_key, referrer_host, platform_host):
+        if entry.get(postprocess_key):
+            postprocess = entry[postprocess_key]
+        download_settings = entry.get('video-download') or {}
+        if not isinstance(download_settings, dict):
+            raise ValueError("video_download.yaml video-download must be a mapping")
+        overrides = download_settings.get(options_key) or {}
+        if not isinstance(overrides, dict):
+            raise ValueError("video_download.yaml yt-dlp must be a mapping")
+        for key, value in overrides.items():
+            if key not in constants.YTDLP_DEFAULTS:
+                raise ValueError(f"Unknown yt-dlp option: {key}")
+            if key == "no-playlist":
+                if not isinstance(value, bool):
+                    raise ValueError("yt-dlp no-playlist must be true or false")
+            elif value is not None and not isinstance(value, str):
+                raise ValueError(f"yt-dlp {key} must be a string or null")
+            options[key] = value
+
+    # Only the server configuration can supply command options.
+    instruction.pop(options_key, None)
+    download.pop(options_key, None)
+    if options:
+        download[options_key] = options
+        if missing_step:
+            process.append({download_key: download})
+            instruction[process_key] = process
+    if external or not instruction.get(postprocess_key):
+        postprocess = postprocess or _load_zoom_ics_postprocess()
         if postprocess:
-            instruction[EventInstructionAttribute.POSTPROCESS.value] = postprocess
-            event[EventField.INSTRUCTION.value] = json.dumps(instruction)
-    except Exception as e:
-        app.logger.warning(f"Could not resolve video_download postprocess: {e}")
+            instruction[postprocess_key] = postprocess
+    event[EventField.INSTRUCTION.value] = json.dumps(instruction)
     return event
 
 def _public_api_key(record):
@@ -848,7 +851,7 @@ def _public_api_key(record):
 @basic_auth.required
 def create_event():
     try:
-        event = _fill_video_download_postprocess(request.json)
+        event = _apply_video_download_config(request.json)
         event = events.create( event)
         return jsonify(event), 200 
     except Exception as e:
@@ -1043,7 +1046,7 @@ def create_external_event():
         event = request.json or {}
         event[EventField.TYPE.value] = EventType.VIDEO_DOWNLOAD.value
         event[EventField.USER_KEY.value] = record[ApiKeyField.USER_KEY.value]
-        event = _apply_video_download_config_postprocess(event, record[ApiKeyField.USER_KEY.value])
+        event = _apply_video_download_config(event, external=True)
         created = events.create(event)
         return jsonify(created), 200
     except (ValueError, KeyError) as e:
